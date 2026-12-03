@@ -43,10 +43,11 @@ Var customPid
   nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /IM "${APP_EXECUTABLE_FILENAME}"`
   Pop $0
   # Scoped path sweep: known helper binaries running from the install dir
-  # (conpty agents, including orphans whose app has exited) plus managed OpenViking server.
+  # (conpty agents, including orphans whose app has exited).
+  # Scoped strictly to $INSTDIR so side-by-side dev DSH/OpenViking instances are NEVER killed.
   # User data (%USERPROFILE%\.dsh and <dataRoot>) is NEVER deleted.
   ${if} $IsPowerShellAvailable == 0
-    nsExec::Exec `"$PowerShellPath" -C "$$names = @('OpenConsole.exe','winpty-agent.exe','${APP_EXECUTABLE_FILENAME}'); Get-CimInstance -ClassName Win32_Process | ? { ($$_.Path -and $$_.Path.StartsWith('$INSTDIR\', 'CurrentCultureIgnoreCase') -and $$names -contains $$_.Name) -or ($$_.CommandLine -and $$_.CommandLine -match 'openviking-server|ov-supervisor\.py') } | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+    nsExec::Exec `"$PowerShellPath" -C "$$names = @('OpenConsole.exe','winpty-agent.exe','${APP_EXECUTABLE_FILENAME}'); Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR\', 'CurrentCultureIgnoreCase') -and $$names -contains $$_.Name} | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
     Pop $0
   ${endIf}
 !macroend

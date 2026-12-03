@@ -14,8 +14,13 @@ const fs = require('fs')
 const { ENTRY_REL, compareVersions, runtimeVersion, prependEnvPath,
   applyProxyEnv, PROXY_ENV_KEYS, normalizeGeneralSettings, hideToTrayEffective } = require('./runtime.js')
 const {
-  loadIntranetConfig, pnpmRegistryFlag, writeAgentPythonShims, applyIntranetServerEnv,
+  loadIntranetConfig, pnpmRegistryFlag, resolveDshHome, writeAgentPythonShims, applyIntranetServerEnv,
 } = require('./intranet-runtime.js')
+// Allow isolated side-by-side dev/test runs on the same machine as daily DSH
+if (process.env.DSH_DESKTOP_USER_DATA && process.env.DSH_DESKTOP_USER_DATA.trim()) {
+  app.setPath('userData', path.resolve(process.env.DSH_DESKTOP_USER_DATA.trim()))
+}
+const dshHomeDir = () => resolveDshHome(app.getPath('home'))
 const { createForwarder, routeFor } = require('./proxy-forward.js')
 const featured = require('./featured.js')
 const crypto = require('crypto')
@@ -737,7 +742,7 @@ function pkgIntactAt(base, name) {
  */
 function healUnresolvableEntries() {
   try {
-    const profileDir = path.join(app.getPath('home'), '.dsh', 'profiles', 'web')
+    const profileDir = path.join(dshHomeDir(), 'profiles', 'web')
     const localNm = path.join(profileDir, 'node_modules')
     const runtimeNm = path.join(bundledDshDir(), 'node_modules')
     const candidates = new Set()
@@ -837,7 +842,7 @@ function applyBootErrorFix(errText) {
         return true
       } catch (err2) { console.error('credentials heal failed:', err2) }
     }
-    const profileDir = path.join(app.getPath('home'), '.dsh', 'profiles', 'web')
+    const profileDir = path.join(dshHomeDir(), 'profiles', 'web')
     const localNm = path.join(profileDir, 'node_modules')
     const runtimeNm = path.join(bundledDshDir(), 'node_modules')
     const names = new Set()
@@ -907,7 +912,7 @@ function applyBootErrorFix(errText) {
     }
     // Unparseable overlay/config file: dsh refuses to boot. The file is
     // quarantined (renamed, content kept).
-    const dshHome = path.join(app.getPath('home'), '.dsh')
+    const dshHome = dshHomeDir()
     const badConfigFiles = new Set()
     // YAML syntax errors: "dsh: failed to parse <label> <path>: YAMLException…"
     for (const m of errText.matchAll(/failed to parse \w+ (.+?\.ya?ml)\b/g)) badConfigFiles.add(m[1])
@@ -1011,7 +1016,7 @@ function syncPresetPlugins() {
       } catch { /* fresh */ }
     }
     if (Object.keys(manifest).length === 0 && managed.length === 0) return
-    const profileDir = path.join(app.getPath('home'), '.dsh', 'profiles', 'web')
+    const profileDir = path.join(dshHomeDir(), 'profiles', 'web')
     const localNm = path.join(profileDir, 'node_modules')
     const runtimeNm = path.join(bundledDshDir(), 'node_modules')
     const resolvable = name => pkgIntactAt(localNm, name) || pkgIntactAt(runtimeNm, name)
@@ -1484,7 +1489,7 @@ function openPluginManager() {
 
 ipcMain.handle('plugins:list', async () => {
   try {
-    const manifest = path.join(app.getPath('home'), '.dsh', 'profiles', 'web', 'package.json')
+    const manifest = path.join(dshHomeDir(), 'profiles', 'web', 'package.json')
     const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8'))
     return { deps: parsed.dependencies ?? {}, bundles: parsed.dsh?.profile?.bundles ?? [] }
   } catch {
@@ -1653,7 +1658,7 @@ async function fetchFeaturedSums(cache, release) {
 
 /** Installed versions of catalog packages, read from the profile's node_modules. */
 function featuredInstalled(entries) {
-  const root = path.join(app.getPath('home'), '.dsh', 'profiles', featured.FEATURED_PROFILE, 'node_modules')
+  const root = path.join(dshHomeDir(), 'profiles', featured.FEATURED_PROFILE, 'node_modules')
   const installed = {}
   for (const entry of entries) {
     if (entry.kind === 'file') continue

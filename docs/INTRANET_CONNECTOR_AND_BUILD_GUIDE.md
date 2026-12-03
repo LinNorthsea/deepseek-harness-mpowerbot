@@ -161,13 +161,22 @@ npm run dist -- --win nsis --x64
 
 ## 四、测试与验收 SOP（三层验证，杜绝“在我机子上能跑”）
 
-### 1. 开发阶段高频联调（无需打包、无需卸载）
+### 1. 同机安全双开联调（你的日常开发壳照常开着，无需打包、无需卸载）
+> 已内置 `DSH_HOME` + `DSH_DESKTOP_USER_DATA` 全路径隔离，`main.js` 绝不触碰你日常开发壳的 `%USERPROFILE%\.dsh` 和 `%APPDATA%\deepseek-harness-desktop`；DSH Web / OV / Bot / Model Bridge 端口全部自动避让，**可与日常开发 Agent 同时双开零干扰**。
+
 ```powershell
-# 用独立 DSH_HOME 隔离本机工作数据，5 秒重置一次干净环境
-$env:DSH_HOME = "C:\tmp\dsh-dev-sandbox"
+# 隔离测试实例的全部状态目录（绝对不碰你日常开发的 ~/.dsh）
+$env:DSH_HOME = "C:\tmp\mpb-test-dsh"
+$env:DSH_DESKTOP_USER_DATA = "C:\tmp\mpb-test-userdata"
+
+# 方式 A：源码直跑（改完即测，不用重新打包）
+cd C:\path\to\deepseek-harness-mpowerbot
 npm start
+
+# 方式 B：直接跑安装版 exe 验证真实打包产物
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness mPowerBot\DeepSeek Harness mPowerBot.exe"
 ```
-重测首次初始化时，直接删除 `C:\tmp\dsh-dev-sandbox` 和对应的测试 `<dataRoot>` 即可，**不碰本机日常数据**。
+重测首次初始化时，关闭测试窗口并删除 `C:\tmp\mpb-test-dsh`、`C:\tmp\mpb-test-userdata` 及测试选定的 `<dataRoot>` 即可，**3 秒重置，完全不碰你日常开发数据**。
 
 ### 2. 发版前必测 A：纯净机器首次安装（推荐 Windows Sandbox）
 > **切记**：在开发机上单纯“卸载 `.exe`”不会删除 `%USERPROFILE%\.dsh` 和 `<dataRoot>`，测不出真正的首次体验！
@@ -212,4 +221,4 @@ git push --force-with-lease origin intranet
 1. `stage-dsh.mjs`：`localEnvOverrides`（`MPOWERBOT_TGZ`）、复制 `intranet-config.json`、`isProtectedPlugin` 跳过裁剪 `dsh-personal-knowledge`；
 2. `main.js`：引入 `intranet-runtime.js`、`getAppUpdater/checkAppUpdates` 内网更新开关、`writeCliLaunchers` 注入 `pnpmRegistryFlag` 与 `writeAgentPythonShims`、`startServer` 调用 `applyIntranetServerEnv`；
 3. `package.json`：`build.files` 含 `intranet-runtime.js`、`asInvoker` + `perMachine: false`、去除外网 GitHub `publish`；
-4. `build/installer.nsh`：`customKillPasses` 附带清理 `openviking-server|ov-supervisor.py`。
+4. `build/installer.nsh`：`customKillPasses` 严格限定在 `$INSTDIR` 范围内，**绝不误杀同机并存的开发壳或开发 OV 进程**，且绝不触碰用户数据。

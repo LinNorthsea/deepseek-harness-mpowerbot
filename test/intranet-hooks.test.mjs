@@ -11,6 +11,7 @@ const {
   loadIntranetConfig,
   writeIntranetNpmrc,
   pnpmRegistryFlag,
+  resolveDshHome,
   resolveAgentPythonPaths,
   writeAgentPythonShims,
   applyIntranetServerEnv,
@@ -86,7 +87,7 @@ test('intranet-runtime resolves isolated agent-python sandbox via storage-pointe
   }
 })
 
-test('syntax check: main.js, stage-dsh.mjs, intranet-runtime.js, and JSON configs parse cleanly', () => {
+test('syntax check & side-by-side isolation: main.js respects DSH_HOME and DSH_DESKTOP_USER_DATA', () => {
   execFileSync(process.execPath, ['--check', 'main.js'], { stdio: 'pipe' })
   execFileSync(process.execPath, ['--check', 'stage-dsh.mjs'], { stdio: 'pipe' })
   execFileSync(process.execPath, ['--check', 'intranet-runtime.js'], { stdio: 'pipe' })
@@ -94,4 +95,19 @@ test('syntax check: main.js, stage-dsh.mjs, intranet-runtime.js, and JSON config
   JSON.parse(readFileSync('intranet-config.json', 'utf8'))
   JSON.parse(readFileSync('intranet-config.example.json', 'utf8'))
   JSON.parse(readFileSync('package.json', 'utf8'))
+
+  const mainSrc = readFileSync('main.js', 'utf8')
+  assert.match(mainSrc, /DSH_DESKTOP_USER_DATA/, 'main.js must support DSH_DESKTOP_USER_DATA override')
+  assert.doesNotMatch(mainSrc, /path\.join\(app\.getPath\('home'\),\s*'\.dsh'/, 'main.js must never hardcode ~/.dsh bypassing DSH_HOME')
+
+  const prev = process.env.DSH_HOME
+  try {
+    delete process.env.DSH_HOME
+    assert.equal(resolveDshHome('/home/tester'), join('/home/tester', '.dsh'))
+    process.env.DSH_HOME = '/tmp/isolated-dsh-home'
+    assert.equal(resolveDshHome('/home/tester'), '/tmp/isolated-dsh-home')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
 })

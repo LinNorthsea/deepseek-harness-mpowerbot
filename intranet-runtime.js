@@ -90,14 +90,18 @@ function pnpmRegistryFlag(config) {
   return `--config.registry=${config.npmRegistry}`
 }
 
+function resolveDshHome(homeDir) {
+  return process.env.DSH_HOME && process.env.DSH_HOME.trim()
+    ? path.resolve(process.env.DSH_HOME.trim())
+    : path.join(homeDir, '.dsh')
+}
+
 /**
  * Resolve the isolated writable Agent Python sandbox (<dataRoot>/env/agent-python/venv)
  * using mPowerBot's storage-pointer.json (NEVER exposes the locked OpenViking venv!).
  */
 function resolveAgentPythonPaths(homeDir, platform = process.platform) {
-  const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.trim()
-    ? path.resolve(process.env.DSH_HOME.trim())
-    : path.join(homeDir, '.dsh')
+  const dshHome = resolveDshHome(homeDir)
   const pointerPath = path.join(dshHome, 'personal-knowledge', 'storage-pointer.json')
   let dataRoot = path.join(dshHome, 'personal-knowledge')
   try {
@@ -217,6 +221,7 @@ module.exports = {
   loadIntranetConfig,
   writeIntranetNpmrc,
   pnpmRegistryFlag,
+  resolveDshHome,
   resolveAgentPythonPaths,
   writeAgentPythonShims,
   applyIntranetServerEnv,
