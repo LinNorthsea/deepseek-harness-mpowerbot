@@ -1217,7 +1217,7 @@ function createWindow() {
     ...windowChrome.options(),
     // 「启动时最小化到托盘」: the window loads hidden and the tray brings it back
     show: !(generalSettings.startMinimized && hideToTrayEffective(generalSettings, process.platform)),
-    icon: process.platform === 'linux' ? path.join(__dirname, 'build', 'icon.png') : undefined,
+    icon: process.platform === 'linux' || (process.platform === 'win32' && !app.isPackaged) ? path.join(__dirname, 'build', 'icon.png') : undefined,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,

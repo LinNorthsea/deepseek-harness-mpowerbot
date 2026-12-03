@@ -41,7 +41,7 @@ fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'dsh-run
 // Preset plugin packages install next to dsh (one node_modules tree);
 // main.js activates them from preset-plugins.json (written below).
 let extraPackages = []
-const flavor = (process.env.DSH_FLAVOR || 'minimal').trim()
+const flavor = (process.env.DSH_FLAVOR || 'intranet').trim()
 const pluginsFile = path.join(here, flavor === 'minimal' ? 'plugins.json' : `plugins-${flavor}.json`)
 if (!fs.existsSync(pluginsFile)) {
   throw new Error(`flavor "${flavor}" 对应的插件清单不存在：${pluginsFile}`)

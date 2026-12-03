@@ -1,6 +1,11 @@
 {
   "packages": [
+    "@linxin666/dsh-client-ui-task-board",
+    "dsh-better-sidebar",
     "dsh-personal-knowledge"
+  ],
+  "carry": [
+    "@huanlin/dsh-plugin-better-locale"
   ],
   "localEnvOverrides": {
     "dsh-personal-knowledge": "MPOWERBOT_TGZ"

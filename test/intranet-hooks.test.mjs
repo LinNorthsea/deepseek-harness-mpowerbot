@@ -129,6 +129,16 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     process.env.DSH_HOME = isolatedHome
     assert.equal(resolveDshHome(testerHome), isolatedHome)
 
+    // Preset plugins regression: keep upstream full presets (minus dsh-ssh) + dsh-personal-knowledge, and default stage flavor to intranet
+    const intranetPlugins = JSON.parse(readFileSync('plugins-intranet.json', 'utf8'))
+    assert.ok(intranetPlugins.packages.includes('dsh-better-sidebar'), 'plugins-intranet.json must include dsh-better-sidebar')
+    assert.ok(intranetPlugins.packages.includes('@linxin666/dsh-client-ui-task-board'), 'plugins-intranet.json must include task-board')
+    assert.ok(intranetPlugins.packages.includes('dsh-personal-knowledge'), 'plugins-intranet.json must include dsh-personal-knowledge')
+    assert.ok(!intranetPlugins.packages.includes('@linxin666/dsh-ssh'), 'plugins-intranet.json must exclude @linxin666/dsh-ssh')
+    assert.ok((intranetPlugins.carry || []).includes('@huanlin/dsh-plugin-better-locale'), 'plugins-intranet.json must carry better-locale')
+    const stageSrc = readFileSync('stage-dsh.mjs', 'utf8')
+    assert.match(stageSrc, /process\.env\.DSH_FLAVOR\s*\|\|\s*'intranet'/, 'stage-dsh.mjs must default DSH_FLAVOR to intranet')
+
     // R03: NSIS installer must NEVER use global taskkill /IM across instances
     const nshSrc = readFileSync(join('build', 'installer.nsh'), 'utf8')
     assert.doesNotMatch(nshSrc, /taskkill\s+\/F(?:\s+\/T)?\s+\/IM/i, 'installer.nsh must NOT globally kill processes by image name')
