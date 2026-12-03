@@ -31,23 +31,25 @@ Var customPid
   ${EndIf}
 !macroend
 
-!macro customKillPasses
-  # Tree-kill by image name: the Electron main process, the dsh server
-  # child (same image, run-as-node), and all their descendants.
-  nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}" /FI "PID ne $customPid"`
-  Pop $0
-  # Second pass without /T or filters: taskkill's tree mode aborts the whole
-  # kill when a descendant is gone or unkillable mid-walk. The CLI shims run
-  # the same image standalone (dsh/pnpm/node on the app exe) with no tree
-  # link to the app.
-  nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /IM "${APP_EXECUTABLE_FILENAME}"`
-  Pop $0
-  # Scoped path sweep: known helper binaries running from the install dir
-  # (conpty agents, including orphans whose app has exited).
-  # Scoped strictly to $INSTDIR so side-by-side dev DSH/OpenViking instances are NEVER killed.
-  # User data (%USERPROFILE%\.dsh and <dataRoot>) is NEVER deleted.
+!macro customCheckScopedRunning outVar
+  # R03: Check strictly whether any process whose ExecutablePath lives under $INSTDIR\ is running.
+  # Never matches side-by-side instances running from a different install directory.
+  # Sets outVar to 0 when at least one scoped process is running (matching FIND_PROCESS convention), 1 otherwise.
   ${if} $IsPowerShellAvailable == 0
-    nsExec::Exec `"$PowerShellPath" -C "$$names = @('OpenConsole.exe','winpty-agent.exe','${APP_EXECUTABLE_FILENAME}'); Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR\', 'CurrentCultureIgnoreCase') -and $$names -contains $$_.Name} | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "$$inst = '$INSTDIR'.TrimEnd('\') + '\'; $$hit = Get-CimInstance -ClassName Win32_Process | Where-Object { $$_.ProcessId -ne $customPid -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1; if ($$hit) { exit 0 } else { exit 1 }"`
+    Pop ${outVar}
+  ${else}
+    !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" ${outVar}
+  ${endIf}
+!macroend
+
+!macro customKillPasses
+  # R03: Strict $INSTDIR-scoped process-tree cleanup ONLY.
+  # NEVER invokes global `taskkill /IM` so side-by-side dev DSH, staging mPowerBot,
+  # or other OpenViking/Python instances running from different directories are NEVER killed.
+  # User data (%USERPROFILE%\.dsh, DSH_HOME, and <dataRoot>) is NEVER deleted.
+  ${if} $IsPowerShellAvailable == 0
+    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "$$inst = '$INSTDIR'.TrimEnd('\') + '\'; $$all = @(Get-CimInstance -ClassName Win32_Process); $$byParent = @{}; foreach ($$p in $$all) { $$pp = [int]$$p.ParentProcessId; if (-not $$byParent.ContainsKey($$pp)) { $$byParent[$$pp] = New-Object 'System.Collections.Generic.List[int]' }; $$byParent[$$pp].Add([int]$$p.ProcessId) }; $$roots = @($$all | Where-Object { $$_.ProcessId -ne $customPid -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [int]$$_.ProcessId }); $$visited = New-Object 'System.Collections.Generic.HashSet[int]'; $$order = New-Object 'System.Collections.Generic.List[int]'; $$q = New-Object 'System.Collections.Generic.Queue[int]'; foreach ($$r in $$roots) { if ($$visited.Add($$r)) { $$q.Enqueue($$r) } }; while ($$q.Count -gt 0) { $$cur = $$q.Dequeue(); $$order.Add($$cur); if ($$byParent.ContainsKey($$cur)) { foreach ($$c in $$byParent[$$cur]) { if ($$c -ne $customPid -and $$visited.Add($$c)) { $$q.Enqueue($$c) } } } }; for ($$i = $$order.Count - 1; $$i -ge 0; $$i--) { Stop-Process -Id $$order[$$i] -Force -ErrorAction SilentlyContinue }"`
     Pop $0
   ${endIf}
 !macroend
@@ -61,7 +63,7 @@ Var customPid
   !insertmacro IS_POWERSHELL_AVAILABLE
   ${GetProcessInfo} 0 $customPid $1 $2 $3 $4
 
-  !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+  !insertmacro customCheckScopedRunning $R0
   ${if} $R0 == 0
     ${ifNot} ${isUpdated}
       MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDOK customDoSweep
@@ -70,22 +72,22 @@ Var customPid
   ${endIf}
 
   customDoSweep:
-  !insertmacro customDetail "正在关闭运行中的 ${PRODUCT_NAME}…" "Closing running ${PRODUCT_NAME}..."
+  !insertmacro customDetail "正在关闭当前安装目录运行中的 ${PRODUCT_NAME}…" "Closing running ${PRODUCT_NAME} in target directory..."
   StrCpy $R1 0
   customKillLoop:
     !insertmacro customKillPasses
     Sleep 800
-    !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+    !insertmacro customCheckScopedRunning $R0
     ${if} $R0 == 0
       IntOp $R1 $R1 + 1
       ${if} $R1 < 4
         Goto customKillLoop
       ${endIf}
       # Still "found" after several rounds: a stuck process (extraction's
-      # retry dialog surfaces it) or a FIND_PROCESS false positive. Log for
+      # retry dialog surfaces it) or a false positive. Log scoped processes for
       # diagnosis and proceed; the install is not blocked here.
       ${if} $IsPowerShellAvailable == 0
-        nsExec::Exec `"$PowerShellPath" -C "Get-Date | Out-File -Encoding utf8 -Append '$DESKTOP\dsh-install-debug.txt'; Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | Select-Object ProcessId,Name,Path | Format-List | Out-File -Encoding utf8 -Append '$DESKTOP\dsh-install-debug.txt'"`
+        nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "Get-Date | Out-File -Encoding utf8 -Append '$DESKTOP\dsh-install-debug.txt'; $$inst = '$INSTDIR'.TrimEnd('\') + '\'; Get-CimInstance -ClassName Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object ProcessId,Name,ExecutablePath | Format-List | Out-File -Encoding utf8 -Append '$DESKTOP\dsh-install-debug.txt'"`
         Pop $0
       ${endIf}
       !insertmacro customDetail "运行检查无法确定，继续安装（详情见桌面上的 dsh-install-debug.txt）" "Close check inconclusive, proceeding (see dsh-install-debug.txt on the desktop)"

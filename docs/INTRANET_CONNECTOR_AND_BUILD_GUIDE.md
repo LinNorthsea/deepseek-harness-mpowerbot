@@ -1,8 +1,8 @@
-# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造、Skill 开发与一体化打包手册 v1.2
+# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造、Skill 开发与一体化打包手册 v1.3
 
 > **适用对象**：内网研发 Agent、Skill/连接器开发者与内网打包运维工程师
-> **桌面壳仓库**：`https://github.com/LinNorthsea/deepseek-harness-mpowerbot`（基于 `Onenightcarnival/deepseek-harness-desktop` Fork，定制分支：`intranet`，当前基线：`v0.2.14-mpowerbot.1`）
-> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（分支：`main`，当前基线：`v0.12.7`，含 PR #17~#20）
+> **桌面壳仓库**：`https://github.com/LinNorthsea/deepseek-harness-mpowerbot`（基于 `Onenightcarnival/deepseek-harness-desktop` Fork，定制分支：`intranet`，当前基线：`v0.2.14-mpowerbot.2`）
+> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（分支：`main`，当前基线：`v0.12.8`，含 PR #17~#21）
 > **目标形态**：交付 **单个免管理员 `.exe` 安装包**（`DeepSeek-Harness-mPowerBot-Setup-*.exe`），普通员工双击安装、打开软件即可在侧边栏直接点开「mPowerBot 助手」完成一键离线初始化，**全程零配置 Node、Python、镜像源与代理**。
 
 ---
@@ -41,7 +41,7 @@
 | 层级 | 运行时路径 / 来源 | 给谁用？ | 权限与镜像源规则 |
 | :--- | :--- | :--- | :--- |
 | **1. Node 运行时**（Electron 44 内嵌） | DSH 宿主 `process.execPath` + `ELECTRON_RUN_AS_NODE=1`<br>壳自动在 `%APPDATA%\deepseek-harness-mpowerbot\bin\` 生成 `node.cmd` / `pnpm.cmd` / `npx.cmd` / `dsh.cmd` 并前置到 `PATH` | 插件本体、`.mjs/.js/.cjs` 连接器脚本、DSH 通用 Agent | `intranet-runtime.js` 自动写入隔离的 `<userData>\intranet.npmrc` 与 `pnpm --config.registry=<npmRegistry>`，**绝不改用户 `~/.npmrc`** |
-| **2. 底座只读 Python 3.13.12**（锁死） | `<dataRoot>\env\python\venv\Scripts\python.exe` | **OpenViking 0.5.5**、DOC `mm-2.1`、**所有 `.py` 连接器采集/抽取/探针脚本** | **禁止任何 Agent 往此 venv `pip install`**！PR #19 已将 `connectors.js` 的 `.py` `probeScript` 与 `business-assets.js` 全部指向此受管 venv |
+| **2. 底座受管 Python 3.13.12**（工程约定只读隔离） | `<dataRoot>\env\python\venv\Scripts\python.exe` | **OpenViking 0.5.5**、DOC `mm-2.1`、**所有 `.py` 连接器采集/抽取/探针脚本** | **工程隔离约束：严禁任何 Agent 往此 venv `pip install`**（非 OS ACL 强只读，靠路径与 shim 隔离）！PR #21 已在内网受管模式下对缺失受管 venv 执行 fail-closed（绝不回退系统 Python） |
 | **3. Agent 专用可写 Python 沙箱** | `<dataRoot>\env\agent-python\venv\Scripts\python.exe`<br>壳自动在 `%APPDATA%\deepseek-harness-mpowerbot\bin\` 生成动态 `python.cmd` / `pip.cmd` 并前置到 `PATH` | **DSH 通用 Agent** 日常写代码、数据分析、自由 `pip install` | 初始化时自动建出并写入 venv 局部 `pip.ini`（指向 `intranet-config.json` 里的公司内网 PyPI 源），**不碰用户系统 Python，坏了可删该目录重建** |
 
 > [!IMPORTANT]
@@ -71,9 +71,9 @@
 - PR #19 已在 `business-assets.js`、`connectors.js`、`ov-service.js` 及桌面壳 `intranet-runtime.js` 中自动合并 `NO_PROXY=127.0.0.1,localhost,::1` + `intranet-config.json` 中的 `noProxyHosts`。
 - 连接器若用 Python `urllib` / `requests` 访问本地回环（`127.0.0.1`），仍建议显式使用 `urllib.request.ProxyHandler({})` 或 `trust_env = False`；访问公司内网业务系统（邮箱/会议/WeLink）时，遵循 `HTTPS_PROXY` / `NO_PROXY` 与 `SSL_CERT_FILE`。
 
-### 规范 3：单配置文件与 DPAPI 凭据隔离（接续 EMAIL v0.1.1 规范）
-- 每个连接器必须在 `connector.json` 中声明 `configFile`（如 `config.json`）和 `secretFields`（如密码/Cookie/Token）。
-- 敏感凭据统一走 Core DPAPI 加密落盘，运行时由 Core 通过环境变量 `MPB_SECRET_<FIELD>` 注入，**禁止明文落盘或打印到 stdout/log**。
+### 规范 3：单配置文件与 DPAPI 凭据隔离（接续 EMAIL v0.1.2 规范）
+- 每个连接器必须在 `connector.json` 中声明 `onboarding.configFile`（如 `config.local.json`）；若存在敏感输入项，必须在 **`fields[]` 中声明 `type: "secret"`**（schema 为 `additionalProperties: false`，不存在顶层 `secretFields` 字段；如 EMAIL 走 Outlook COM Windows 登录态可不含 secret 字段）。
+- 所有 `type: "secret"` 字段统一走 Core DPAPI 加密落盘，运行时由 Core 通过环境变量 `MPB_SECRET_<FIELD>` 注入，**禁止明文落盘或打印到 stdout/log**。
 - 所有连接器脚本必须通过 `MPB_CONNECTOR_CONFIG_FILE` / `MPB_CONNECTOR_DATA_DIR` / `MPB_CONNECTOR_STATE_FILE` 读取自身配置与状态，严禁硬编码个人绝对路径（如 `C:\Users\xxx`）。
 
 ### 规范 4：`probeScript` 返回规范与 `AUTH_EXPIRED` 状态
@@ -118,14 +118,15 @@
    npm run release:allinone
    # 产出类似：dist/dsh-personal-knowledge-0.12.7-allinone.tgz
    ```
-3. 使用 `pack-intranet-release.mjs` 把根级 `connectors\`（EMAIL / MEETING / WeLink）叠进 `.tgz`（完全离线）：
+3. 使用 `pack-intranet-release.mjs` 把根级 `connectors\`（EMAIL / MEETING / WeLink）叠进 `.tgz`（内置 R04 清洁门禁、默认排除 `tests/` 并自动产出 `release-manifest.json`）：
    ```powershell
    node scripts/pack-intranet-release.mjs `
-     --base dist/dsh-personal-knowledge-0.12.7-allinone.tgz `
-     --connectors "$WS\connectors" `
-     --out "$OUT_DIR\dsh-personal-knowledge-0.12.7-intranet-allinone.tgz"
+     --base-tgz dist/dsh-personal-knowledge-0.12.8-allinone.tgz `
+     --connectors-dir "$WS\connectors" `
+     --out "$OUT_DIR\dsh-personal-knowledge-0.12.8-intranet-allinone.tgz" `
+     --release-id "mPowerBot-intranet-2026.12.03.1"
    ```
-   > 确认 `$WS\connectors` 下每个连接器目录均包含合法 `connector.json`、`probe.*`、采集/抽取脚本，且不携带个人 `.credentials` 或本地测试缓存。
+   > 确认 `$WS\connectors` 下每个连接器目录均包含合法 `connector.json`、`probe.*`、采集/抽取脚本；若混入 `__pycache__`、`*.pyc`、`.env*`、`.credentials*`、`config.local.json`、`connection.json`、`state.json`、`*.log` 或重复 ID，合包脚本将直接报错拦截。
 
 ### 步骤 2：同步工作区根级 `intranet-config.json` 到本次桌面壳版本目录
 
@@ -361,7 +362,7 @@ git push --force-with-lease origin intranet
 
 | 来源 | 需要内网提前确认并预置的非敏感默认值 |
 | :--- | :--- |
-| **EMAIL（邮件）** | 默认邮件服务器协议/主机/端口（IMAP / Exchange / Webmail API）、默认认证方式（SSO / 令牌 / 密码）、默认首次回溯天数（如 30 天）、排除文件夹清单（如垃圾邮件/已删除） |
+| **EMAIL（邮件）** | **已定案采用 Outlook COM 本机桥方案**（复用 Windows Outlook 登录态，无独立密码/Token），默认参数 `folders=Inbox,Sent Items`、`days=7`、`overlapDays=2`；Windows 计划任务必须按实例命名空间隔离（如 `mPowerBot\instances\<instanceId>\email-collector`） |
 | **MEETING（会议）** | 内网会议纪要/录屏转写平台 API 地址或导出入口、认证方式、默认拉取周期（如每 120 分钟） |
 | **WeLink / IM（即时通讯）** | 接入方式（开放平台 AppID / 本地客户端导出 / Cookie SSO）、默认同步范围策略（群聊/私聊白名单）、限流间隔 |
 | **DOC（本地文档）** | 内网办公机常见加密/DRM 文档后缀约束（如透明加密是否影响 Python 读取）、默认建议扫描扩展名与排除目录 |
