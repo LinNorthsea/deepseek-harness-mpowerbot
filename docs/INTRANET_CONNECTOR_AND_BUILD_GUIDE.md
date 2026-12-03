@@ -1,8 +1,8 @@
-# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造与一体化打包手册 v1.0
+# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造、Skill 开发与一体化打包手册 v1.1
 
-> **适用对象**：内网研发 Agent 与内网打包运维工程师
+> **适用对象**：内网研发 Agent、Skill/连接器开发者与内网打包运维工程师
 > **桌面壳仓库**：`https://github.com/LinNorthsea/deepseek-harness-mpowerbot`（基于 `Onenightcarnival/deepseek-harness-desktop` Fork，定制分支：`intranet`）
-> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（基线：`main@e053af7`，含 PR #17 / #18 / #19）
+> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（基线：`main@0add81a`，含 PR #17 / #18 / #19）
 > **目标形态**：交付 **单个免管理员 `.exe` 安装包**（`DeepSeek-Harness-mPowerBot-Setup-*.exe`），普通员工双击安装、打开软件即可在侧边栏直接点开「mPowerBot 助手」完成一键离线初始化，**全程零配置 Node、Python、镜像源与代理**。
 
 ---
@@ -222,3 +222,123 @@ git push --force-with-lease origin intranet
 2. `main.js`：引入 `intranet-runtime.js`、`getAppUpdater/checkAppUpdates` 内网更新开关、`writeCliLaunchers` 注入 `pnpmRegistryFlag` 与 `writeAgentPythonShims`、`startServer` 调用 `applyIntranetServerEnv`；
 3. `package.json`：`build.files` 含 `intranet-runtime.js`、`asInvoker` + `perMachine: false`、去除外网 GitHub `publish`；
 4. `build/installer.nsh`：`customKillPasses` 严格限定在 `$INSTDIR` 范围内，**绝不误杀同机并存的开发壳或开发 OV 进程**，且绝不触碰用户数据。
+
+---
+
+## 六、内网 Agent 集成测试与 Skill 开发十大铁律（防犯浑、禁反问）
+
+> [!CAUTION]
+> 以下 10 条为**强制执行红线**。内网研发 Agent 在编写 Skill、开发连接器、执行集成测试时必须按下列确定性规则直接执行，**禁止自由发挥、禁止混用 WSL/系统环境、禁止把“该用哪个 Python/连哪个 OV”反抛给用户询问**。
+
+### 铁律 1：Python 解释器唯一判定树（严禁扫全盘后反问用户）
+遇到需要运行 Python 时，按场景**直接命中唯一路径**，绝不询问用户：
+1. **连接器脚本 / 探针 / OpenViking / DOC 抽取 / 集成测试**：
+   - 先读 `%DSH_HOME%\personal-knowledge\storage-pointer.json`（未设 `DSH_HOME` 则读 `%USERPROFILE%\.dsh\personal-knowledge\storage-pointer.json`）拿到 `dataRoot`；
+   - **唯一合法解释器**：`<dataRoot>\env\python\venv\Scripts\python.exe`；
+   - **严禁**使用系统 `python`、`C:\Python*`、Anaconda 或 WSL 里的 `python3` 跑连接器测试；
+   - **严禁**往 `<dataRoot>\env\python\venv` 里执行 `pip install`（会破坏锁死的 OpenViking 0.5.5 依赖树！）。
+2. **通用 Agent 写临时分析脚本或按需安装第三方包**：
+   - **唯一合法解释器**：`<dataRoot>\env\agent-python\venv\Scripts\python.exe`（或壳已前置到 `PATH` 的 `python` / `pip` shim）。
+3. **若受管 venv 尚未创建**：直接提示“请先完成 mPowerBot 初始化生成受管 Python 环境”，**不要擅自回退到系统脏 Python 凑合跑**。
+
+### 铁律 2：严禁连接 WSL 中的 OpenViking，严禁硬编码 `1933` 端口
+- 桌面发行版的 OpenViking 永远是 **Windows 本机受管进程**（路径 `<dataRoot>\openviking\`）。
+- **禁止**在测试脚本里去连 WSL 里的 OV（极易触发旧数据串库和 Windows→WSL 端口转发断流 D-14）。
+- **禁止**硬编码 `http://127.0.0.1:1933`（同机双开时测试实例会自动避让到 `1934~1945`）：
+  - 必须从目标实例的 `<dataRoot>\openviking\ov.conf` 读取 `server.port`；
+  - 调用前核验该端口监听进程为本机受管 `python.exe`（而非 `wslrelay.exe`），再调用 `/health`。
+
+### 铁律 3：所有本地回环请求必须显式绕过企业代理（根治 504）
+- 凡是测试脚本访问 `127.0.0.1` / `localhost`（OV 服务、Model Bridge、DSH Web），**禁止依赖默认代理环境**：
+  - Python `urllib`：`urllib.request.build_opener(urllib.request.ProxyHandler({}))`
+  - Python `requests`：`s = requests.Session(); s.trust_env = False`
+  - PowerShell 命令行：`curl.exe --noproxy "*" http://127.0.0.1:<port>/health`
+- 如果本地请求返回 `502 / 504`，第一反应是检查是否误走了企业代理，**不要误报“OV 服务崩溃”**。
+
+### 铁律 4：Node 子进程一律走宿主 `process.execPath + ELECTRON_RUN_AS_NODE=1`
+- 任何 `.mjs / .js` 脚本内如需派生子进程，必须使用 `process.execPath` 并注入 `ELECTRON_RUN_AS_NODE=1`，严禁硬编码 `spawn('node', ...)`。
+- 独立终端（非壳内）跑脚本时优先使用 `%APPDATA%\deepseek-harness-mpowerbot\bin\node.cmd`；严禁在报错或文档里要求最终用户安装 Node.js。
+
+### 铁律 5：同机集成测试必须全路径隔离，严禁全局 `taskkill`
+- 启动任何桌面壳测试实例前，**必须同时设定** `$env:DSH_HOME`、`$env:DSH_DESKTOP_USER_DATA` 和独立测试 `<dataRoot>`（均置于 `C:\tmp\mpb-test-*`）。
+- **严禁**读写 `%USERPROFILE%\.dsh` 里的真实文件。
+- **严禁**执行 `taskkill /IM python.exe /F` 或 `Stop-Process -Name python` 等全局杀进程命令（会误杀日常开发壳或同事的后台进程）；只允许按明确记录的 PID 停止测试进程。
+
+### 铁律 6：Skill（`SKILL.md`）开发五条硬准则（逻辑下沉脚本、最小权限）
+1. **Skill 只负责交互编排，不写脆弱的拼命令逻辑**：所有探测、配置读写、数据采集、抽取校验必须封装在经过单测的 `.mjs / .py` 脚本中，通过 `MPB_CONNECTOR_CONFIG_FILE` / `MPB_CONNECTOR_DATA_DIR` / `MPB_CONNECTOR_STATE_FILE` / `MPB_SECRET_*` 传参；
+2. **显式声明最小 `allowedTools`**：Core 对 `allowedTools: []` 为 fail-closed 严格拦截，必须按需在 `connector.json` 声明最小工具集，绝不放开无关工具；
+3. **零硬编码路径、零环境安装指令**：`SKILL.md` 里不得出现个人路径（`C:\Users\...`）、不得让 Agent 跑 `pip install / npm install`、不得让 Agent 自己去挑 Python/Node；
+4. **凭据零泄露**：所有密钥/Cookie/Token 字段在表单中标记 `type: "secret"` 走 DPAPI 加密，任何脚本的 stdout/stderr/log 均不得打印明文凭据；
+5. **标准错误信号**：登录态失效必须明确返回 `AUTH_EXPIRED`（触发 Core 自动暂停与 Overview 顶部提醒），避免定时任务死循环锁死域账号。
+
+### 铁律 7：打包前强制执行“脏文件与敏感信息清零”检查
+往 `pack-intranet-release.mjs` 传入内网连接器目录前，必须确认目录内**零残留**以下文件：
+- `.env*`、`.credentials*`、`*.key`、`*.pem`、`*.pfx`
+- 个人实测产生的 `config.json`（仅保留无密 `config.example.json`）、`state.json`、`connection.json`
+- `*.log`、`__pycache__/`、`.pytest_cache/`、个人真实邮件/会议/聊天测试样本
+
+### 铁律 8：集成测试必须走完“四级真链路门禁”，单脚本跑通不算完工
+每个内网连接器交付验收必须按顺序全部通过：
+1. **L1 静态与探针**：`connector.json` 校验通过 + 脏文件清零 + `probeScript` 在受管解释器下返回合法末行 JSON；
+2. **L2 抽取契约**：生成合法 `SourceBatch` + `RepresentationBatch` + UTF-8 `content_faithful.md`（含 `<!-- evidence:<id> -->` 锚点，无反斜杠 `\` 混入 `viking://` URI）；
+3. **L3 Core 真入库与召回**：通过 Core `pipeline` 完整跑通 `collect → extract → intake → OV published/sources`，并用 OV `find` 验证可向量召回；
+4. **L4 端到端小波 Compile**：选取 3~5 条该来源真实 RAW 跑 1 次小波 Compile（经 Model Bridge），验证生成 Wiki 正确引用该来源、无断链、H07 幻觉引用为 0。
+
+### 铁律 9：Windows UTF-8 与路径规范
+- 所有 Python 脚本读写文件显式声明 `encoding="utf-8"`，JSON 写入设 `ensure_ascii=False`；
+- 禁止把 Windows 路径直接拼入 `viking://` URI（必须统一转为 POSIX `/` 并通过 Core URI 校验）。
+
+### 铁律 10：Compile 联调严禁绕过 Model Bridge 裸打上游网关
+- 任何 Compile 联调或压测必须经过 **Model Bridge**（内置 25 RPM 滑窗限速 + 429 指数退避 + 瞬态 401 重试与连续 401 熔断 + 实时 Token 熔断），严禁手动把 `ov.conf` 的 `vlm.api_base` 直连裸网关导致撞 RPM 上限拖垮 Agent。
+
+---
+
+## 七、需要内网提前提供的预配置清单（Pre-configuration Checklist）
+
+在正式构建内网全员发行包（`.exe`）前，请内网管理员/运维与各连接器负责人一次性填齐以下 **5 组预配置**（**全程不含任何个人 API Key 或个人账号密码**）：
+
+### 1. 内网镜像源与桌面壳基础配置（填入 `deepseek-harness-mpowerbot/intranet-config.json`）
+
+| 配置项 | 是否必填 | 说明与示例 |
+| :--- | :---: | :--- |
+| `npmRegistry` | **必填** | 公司内网 npm 私有镜像源 URL（例：`https://npm.corp.internal/`），注入隔离 `intranet.npmrc` 与 `pnpm.cmd` |
+| `pipIndexUrl` | **必填** | 公司内网 PyPI 镜像源 URL（例：`https://pypi.corp.internal/simple`），注入 Agent 沙箱局部 `pip.ini` |
+| `pipTrustedHost` | 推荐 | 内网 PyPI 镜像域名（留空则自动从 `pipIndexUrl` 解析主机名） |
+| `pipCertPath` | 按需 | 若内网使用企业自签 SSL 根证书，提供随包或标准路径的 CA `.pem` 文件 |
+| `noProxyHosts` | **必填** | 免代理内网域名/网段白名单（必含 `127.0.0.1,localhost,::1`，追加公司内网后缀如 `*.corp.internal`、`10.*`） |
+| `disableGithubUpdate` | **锁定 `true`** | 禁止客户端连接外网 GitHub 检查更新 |
+| `updateUrl` | 推荐 | 内网静态文件服务器目录 URL（Nginx / MinIO，存放 `.exe` 与 `latest.yml`，实现全员自动静默更新；暂不启用留空） |
+| `ELECTRON_MIRROR`（打包机环境变量） | **打包机必填** | 内网 Electron 二进制下载镜像地址（仅构建 `.exe` 时拉取 Electron 44 用，不进安装包） |
+
+### 2. 默认模型与 Embedding 网关配置（不含个人 Key）
+
+| 配置项 | 是否必填 | 说明与用途 |
+| :--- | :---: | :--- |
+| 默认 LLM 网关 Base URL & 推荐模型 ID | **必填** | 对话与 Compile 默认模型入口；同时确认网关单 Key 的 **RPM 上限**（用于确认 `PK_COMPILE_MAX_RPM`，默认 `25`） |
+| `defaultEmbeddingEndpoint` | **必填** | 内网 Embedding API Base URL（例：`https://embed.corp.internal/v1`） |
+| `defaultEmbeddingModel` & `defaultEmbeddingDimension` | **必填** | 模型名称与精确维度（如 `BAAI/bge-m3` / `1024`），以及单条最大输入 Token 限制 |
+| 网关夜间维护/切换窗口时间 | **强烈建议** | 核实上游网关是否存在夜间维护或 Key 池切换导致的短暂 401（如此前 `01:09` 现象），用于设定夜间 Compile 默认 `windowStart` / `windowEnd` 与单夜上限 `maxNightTokens` |
+
+### 3. 企业代理与 SSL 证书策略
+
+| 配置项 | 说明 |
+| :--- | :--- |
+| 默认上网/内网代理模式 | 明确公司办公机默认是「直连」「系统 PAC 自动代理」还是「固定内网代理 `host:port`」 |
+| 企业自签根 CA 证书 | 确认企业代理/内网网关是否使用自签根证书；若已安装到 Windows 系统证书库，壳已默认启用 `NODE_USE_SYSTEM_CA=1`；若需额外 `.pem`，需一并提供 |
+
+### 4. 四大业务来源连接器预置参数（写入各连接器 `connector.json` / `config.example.json`）
+
+| 来源 | 需要内网提前确认并预置的非敏感默认值 |
+| :--- | :--- |
+| **EMAIL（邮件）** | 默认邮件服务器协议/主机/端口（IMAP / Exchange / Webmail API）、默认认证方式（SSO / 令牌 / 密码）、默认首次回溯天数（如 30 天）、排除文件夹清单（如垃圾邮件/已删除） |
+| **MEETING（会议）** | 内网会议纪要/录屏转写平台 API 地址或导出入口、认证方式、默认拉取周期（如每 120 分钟） |
+| **WeLink / IM（即时通讯）** | 接入方式（开放平台 AppID / 本地客户端导出 / Cookie SSO）、默认同步范围策略（群聊/私聊白名单）、限流间隔 |
+| **DOC（本地文档）** | 内网办公机常见加密/DRM 文档后缀约束（如透明加密是否影响 Python 读取）、默认建议扫描扩展名与排除目录 |
+
+### 5. 内网打包机与纯净验收机基线
+
+| 环境 | 最低要求 |
+| :--- | :--- |
+| **内网打包机（1 台）** | Windows x64、已配好内网 npm 源与 `ELECTRON_MIRROR`、Node `>= 22.5`、磁盘剩余 `>= 15 GB` |
+| **纯净验收环境（1 套）** | Windows 10/11 **Windows Sandbox** 或标准办公裸机 VM（**严禁预装系统 Node / Python**），用于发版前首次安装与覆盖升级双场景签收 |
+
