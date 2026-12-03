@@ -1,9 +1,36 @@
-# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造、Skill 开发与一体化打包手册 v1.1
+# DeepSeek Harness mPowerBot（内网二开桌面版）连接器改造、Skill 开发与一体化打包手册 v1.2
 
 > **适用对象**：内网研发 Agent、Skill/连接器开发者与内网打包运维工程师
-> **桌面壳仓库**：`https://github.com/LinNorthsea/deepseek-harness-mpowerbot`（基于 `Onenightcarnival/deepseek-harness-desktop` Fork，定制分支：`intranet`）
-> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（基线：`main@0add81a`，含 PR #17 / #18 / #19）
+> **桌面壳仓库**：`https://github.com/LinNorthsea/deepseek-harness-mpowerbot`（基于 `Onenightcarnival/deepseek-harness-desktop` Fork，定制分支：`intranet`，当前基线：`v0.2.14-mpowerbot.1`）
+> **核心插件仓库**：`https://github.com/LinNorthsea/dsh-personal-assit`（分支：`main`，当前基线：`v0.12.7`，含 PR #17~#20）
 > **目标形态**：交付 **单个免管理员 `.exe` 安装包**（`DeepSeek-Harness-mPowerBot-Setup-*.exe`），普通员工双击安装、打开软件即可在侧边栏直接点开「mPowerBot 助手」完成一键离线初始化，**全程零配置 Node、Python、镜像源与代理**。
+
+---
+
+## 零、内网标准工作区目录规范（多版本并存、只增不删）
+
+为方便外网迭代与内网本地版本追溯，所有内网集成工作区统一采用以下目录结构：
+
+```text
+<工作区根目录>\
+├── source_code\                                     # 外网同步源码目录（严格按版本归档，只增不删！）
+│   ├── dsh-personal-assit-v0.12.7\                  # 核心插件版本目录（格式：dsh-personal-assit-v0.x.x）
+│   ├── dsh-personal-assit-v0.x.x\                   # 后续新版直接平级放入，严禁删除旧版本
+│   ├── deepseek-harness-mpowerbot-v0.2.14-mpowerbot.1\  # 二开桌面壳版本目录（格式：deepseek-harness-mpowerbot-v0.x.x*）
+│   └── deepseek-harness-mpowerbot-v0.x.x\           # 后续新版直接平级放入，严禁删除旧版本
+├── intranet-config.json                             # 内网镜像源/代理/更新配置（跨版本复用，唯一真源）
+├── connectors\                                      # 内网自有连接器源码（跨版本复用，绝不放进 source_code\）
+│   ├── email\                                       # EMAIL 连接器干净源码
+│   ├── meeting\                                     # 会议连接器干净源码
+│   └── welink\                                      # WeLink 连接器干净源码
+└── releases\                                        # 按版本归档构建产物（.tgz / Setup.exe / latest.yml）
+    └── v0.12.7_shell-v0.2.14-mpowerbot.1\
+```
+
+**内网 Agent 必须遵守的目录铁律**：
+1. **只增不删**：严禁删除、重命名或覆盖 `source_code\` 下的任何历史版本目录；
+2. **版本显式锁定**：每次开发、打包或测试前，先在 `source_code\` 下按语义版本定位最新目录（或用户指定版本），并在输出开头明确声明本次使用的两个源码目录路径与版本号；
+3. **配置与连接器外置**：严禁把 `connectors\` 业务源码或真实 `intranet-config.json` 只改在某个旧版本 `source_code\` 目录里——始终以工作区根级 `connectors\` 和 `intranet-config.json` 为唯一真源，打包新版时直接复制到新版桌面壳目录或通过参数传入。
 
 ---
 
@@ -75,36 +102,34 @@
 
 整个打包分 **3 步**：① 打核心插件一体化 `.tgz`（含内网连接器） → ② 填写内网镜像源配置 → ③ 用 `deepseek-harness-mpowerbot` 打出单 `.exe`。
 
-### 步骤 1：在 `dsh-personal-assit` 打出含内网连接器的插件 `.tgz`
+### 步骤 1：在 `source_code\dsh-personal-assit-v0.x.x` 打出含内网连接器的插件 `.tgz`
 
-1. 拉取核心插件最新 `main`（需包含 PR #17 / #18 / #19）：
+1. 进入本次目标版本的插件源码目录（例如 `v0.12.7`）：
    ```powershell
-   cd C:\path\to\dsh-personal-assit
-   git pull origin main
+   $WS = "D:\intranet-mpowerbot"
+   $PLUGIN_DIR = "$WS\source_code\dsh-personal-assit-v0.12.7"
+   $SHELL_DIR  = "$WS\source_code\deepseek-harness-mpowerbot-v0.2.14-mpowerbot.1"
+   $OUT_DIR    = "$WS\releases\v0.12.7_shell-v0.2.14-mpowerbot.1"
+   New-Item -ItemType Directory -Force -Path $OUT_DIR | Out-Null
    ```
 2. 构建基础全离线 `.tgz`（含 `bundled-offline` Python 3.13.12 + OV 0.5.5 + `build/client.js`）：
    ```powershell
+   cd $PLUGIN_DIR
    npm run release:allinone
-   # 产出类似：dist/dsh-personal-knowledge-0.11.0-allinone.tgz
+   # 产出类似：dist/dsh-personal-knowledge-0.12.7-allinone.tgz
    ```
-3. 使用 `pack-intranet-release.mjs` 把内网连接器（EMAIL / MEETING / WeLink）叠进 `.tgz`（完全离线）：
+3. 使用 `pack-intranet-release.mjs` 把根级 `connectors\`（EMAIL / MEETING / WeLink）叠进 `.tgz`（完全离线）：
    ```powershell
    node scripts/pack-intranet-release.mjs `
-     --base dist/dsh-personal-knowledge-0.11.0-allinone.tgz `
-     --connectors C:\path\to\intranet-connectors `
-     --out dist/dsh-personal-knowledge-intranet-allinone.tgz
+     --base dist/dsh-personal-knowledge-0.12.7-allinone.tgz `
+     --connectors "$WS\connectors" `
+     --out "$OUT_DIR\dsh-personal-knowledge-0.12.7-intranet-allinone.tgz"
    ```
-   > 确认 `C:\path\to\intranet-connectors` 下每个连接器目录均包含合法 `connector.json`、`probe.*`、采集/抽取脚本，且不携带个人 `.credentials` 或本地测试缓存。
+   > 确认 `$WS\connectors` 下每个连接器目录均包含合法 `connector.json`、`probe.*`、采集/抽取脚本，且不携带个人 `.credentials` 或本地测试缓存。
 
-### 步骤 2：在 `deepseek-harness-mpowerbot`（`intranet` 分支）配置内网镜像源
+### 步骤 2：同步工作区根级 `intranet-config.json` 到本次桌面壳版本目录
 
-1. 检出 `intranet` 分支：
-   ```powershell
-   cd C:\path\to\deepseek-harness-mpowerbot
-   git checkout intranet
-   git pull origin intranet
-   ```
-2. 参照 `intranet-config.example.json` 编辑仓库根目录的 **`intranet-config.json`**（仅需填一次）：
+1. 参照 `$SHELL_DIR\intranet-config.example.json` 在**工作区根目录**维护唯一真源 `$WS\intranet-config.json`（跨版本复用，仅需填一次）：
    ```json
    {
      "npmRegistry": "https://<你的内网npm镜像地址>/",
@@ -128,13 +153,17 @@
    - `disableGithubUpdate: true`：彻底禁止访问外网 GitHub 检查更新；
    - `updateUrl`：留空则纯离线不检查更新；填写内网 Nginx/MinIO 静态目录 URL 则自动开启内网一键静默升级；
    - `npmRegistry` / `pipIndexUrl`：分别注入到隔离的 `<userData>\intranet.npmrc`（及 `pnpm.cmd`）和 `<dataRoot>\env\agent-python\venv\pip.ini`。
+2. 打包前将工作区根级 `intranet-config.json` 复制到当前版本的桌面壳目录：
+   ```powershell
+   Copy-Item "$WS\intranet-config.json" "$SHELL_DIR\intranet-config.json" -Force
+   ```
 
 ### 步骤 3：Stage + 打包单 `.exe` 安装包
 
 在打包机（需配置好内网 npm 镜像以拉取 `@deepseek-ai/dsh` 与 `electron` 二进制，或配置 `ELECTRON_MIRROR` 指向内网 Electron 镜像）执行：
 
 ```powershell
-cd C:\path\to\deepseek-harness-mpowerbot
+cd $SHELL_DIR
 
 # 1. 安装打包壳自身开发依赖（electron / electron-builder）
 $env:NPM_CONFIG_REGISTRY = "https://<你的内网npm镜像地址>/"
@@ -146,11 +175,13 @@ npm run test:intranet
 
 # 3. 预置 DSH 运行时 + 我们的内网一体化插件 .tgz + intranet-config.json
 $env:DSH_FLAVOR = "intranet"
-$env:MPOWERBOT_TGZ = "C:\path\to\dsh-personal-assit\dist\dsh-personal-knowledge-intranet-allinone.tgz"
+$env:MPOWERBOT_TGZ = "$OUT_DIR\dsh-personal-knowledge-0.12.7-intranet-allinone.tgz"
 node stage-dsh.mjs win32 x64
 
-# 4. 打出免管理员 Windows NSIS 安装包
+# 4. 打出免管理员 Windows NSIS 安装包并归档到 releases/
 npm run dist -- --win nsis --x64
+Copy-Item dist\DeepSeek-Harness-mPowerBot-Setup-*.exe $OUT_DIR\ -Force
+if (Test-Path dist\latest.yml) { Copy-Item dist\latest.yml $OUT_DIR\ -Force }
 ```
 
 **产出位置**：
