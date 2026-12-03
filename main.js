@@ -13,6 +13,9 @@ const path = require('path')
 const fs = require('fs')
 const { ENTRY_REL, compareVersions, runtimeVersion, prependEnvPath,
   applyProxyEnv, PROXY_ENV_KEYS, normalizeGeneralSettings, hideToTrayEffective } = require('./runtime.js')
+const {
+  loadIntranetConfig, pnpmRegistryFlag, writeAgentPythonShims, applyIntranetServerEnv,
+} = require('./intranet-runtime.js')
 const { createForwarder, routeFor } = require('./proxy-forward.js')
 const featured = require('./featured.js')
 const crypto = require('crypto')
@@ -61,11 +64,21 @@ const APP_FLAVOR = (() => {
 let appUpdater = null
 let appUpdateState = 'idle' // idle | checking | available | downloading | downloaded
 let appUpdateInfo = null
+function getIntranetConfig() {
+  try { return loadIntranetConfig(bundledDshDir(), app.getPath('userData'), __dirname) }
+  catch { return loadIntranetConfig('', '', __dirname) }
+}
+
 function getAppUpdater() {
-  if (process.platform !== 'win32' || !UPDATE_REPO || !app.isPackaged) return null
+  const intranetCfg = getIntranetConfig()
+  if (intranetCfg.disableGithubUpdate && !intranetCfg.updateUrl) return null
+  if (process.platform !== 'win32' || (!UPDATE_REPO && !intranetCfg.updateUrl) || !app.isPackaged) return null
   if (appUpdater) return appUpdater
   try {
     const { autoUpdater } = require('electron-updater')
+    if (intranetCfg.updateUrl) {
+      autoUpdater.setFeedURL({ provider: 'generic', url: intranetCfg.updateUrl })
+    }
     autoUpdater.autoDownload = false
     autoUpdater.autoInstallOnAppQuit = true
     // The channel setter turns allowDowngrade on; it is reset right after.
@@ -140,7 +153,20 @@ function restartForUpdate() {
  * @param interactive - also report "already up to date" / errors via dialog.
  */
 async function checkAppUpdates(interactive) {
-  if (!UPDATE_REPO) return
+  const intranetCfg = getIntranetConfig()
+  if (intranetCfg.disableGithubUpdate && !intranetCfg.updateUrl) {
+    if (interactive) {
+      await dialog.showMessageBox({
+        type: 'info',
+        title: 'DeepSeek Harness mPowerBot',
+        message: t('当前为内网离线发行版'),
+        detail: t('已关闭外网 GitHub 自动更新；如需升级请使用内网发布包或在内网配置 updateUrl。'),
+        buttons: [t('好')],
+      })
+    }
+    return
+  }
+  if (!UPDATE_REPO && !intranetCfg.updateUrl) return
   if (appUpdateState === 'downloaded') { await offerRestartForUpdate(appUpdateInfo); return }
   if (appUpdateState === 'downloading') {
     if (interactive) await dialog.showMessageBox({ type: 'info', title: 'DeepSeek Harness', message: t('更新正在后台下载'), detail: t('下载完成后会提示重启。'), buttons: [t('好')] })
@@ -531,6 +557,10 @@ function writeCliLaunchers() {
   const npxShim = path.join(binDir, 'npx-shim.js')
   fs.writeFileSync(npxShim, NPX_SHIM_SOURCE)
   require('./runtime').removeLegacyUvLaunchers(binDir)
+  const intranetCfg = getIntranetConfig()
+  const regFlag = pnpmRegistryFlag(intranetCfg)
+  const pnpmRegArg = regFlag ? ` ${regFlag}` : ''
+  try { writeAgentPythonShims(binDir, app.getPath('home'), process.platform, exe) } catch { /* best effort */ }
   if (process.platform === 'win32') {
     const winProxy = proxyShimLines(true).join('\r\n') + '\r\n'
     fs.writeFileSync(path.join(binDir, 'dsh.cmd'),
@@ -546,7 +576,7 @@ function writeCliLaunchers() {
       // Both keys work only as CLI flags before the subcommand (env and
       // npmrc are ignored). dsh resolves pnpm via PATH, i.e. this shim.
       fs.writeFileSync(path.join(binDir, 'pnpm.cmd'),
-        `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\nset "PATH=${binDir};%PATH%"\r\n${winProxy}"${exe}" "${pnpmCjs}" --config.minimum-release-age=0 --config.auto-install-peers=false %*\r\n`)
+        `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\nset "PATH=${binDir};%PATH%"\r\n${winProxy}"${exe}" "${pnpmCjs}" --config.minimum-release-age=0 --config.auto-install-peers=false${pnpmRegArg} %*\r\n`)
       // `npx` → `pnpm dlx` through a small argv filter (npx-only flags are
       // dropped). cross-spawn (the MCP SDK's spawner) resolves .cmd shims on
       // PATH.
@@ -563,7 +593,7 @@ function writeCliLaunchers() {
     if (fs.existsSync(pnpmCjs)) {
       // flags: see the .cmd twin above
       fs.writeFileSync(path.join(binDir, 'pnpm'),
-        `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexport PATH="${binDir}:$PATH"\n${shProxy}exec "${exe}" "${pnpmCjs}" --config.minimum-release-age=0 --config.auto-install-peers=false "$@"\n`, { mode: 0o755 })
+        `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexport PATH="${binDir}:$PATH"\n${shProxy}exec "${exe}" "${pnpmCjs}" --config.minimum-release-age=0 --config.auto-install-peers=false${pnpmRegArg} "$@"\n`, { mode: 0o755 })
       // see the .cmd twin above
       fs.writeFileSync(path.join(binDir, 'npx'),
         `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexport PATH="${binDir}:$PATH"\nexport DSHDESKTOP_PNPM_CJS="${pnpmCjs}"\n${shProxy}exec "${exe}" "${npxShim}" "$@"\n`, { mode: 0o755 })
@@ -1086,6 +1116,13 @@ async function startServer() {
       prependEnvPath(env, binDir, path.delimiter)
     } catch { /* CLI launchers are best-effort */ }
     withProxyEnv(env)
+    try {
+      applyIntranetServerEnv(env, {
+        runtimeDir: bundledDshDir(),
+        userDataDir: app.getPath('userData'),
+        config: getIntranetConfig(),
+      })
+    } catch { /* optional intranet config */ }
     withNodePreloadEnv(env)
     // The server and Windows sandbox share setupHiddenConsole's hidden console.
     // CLI launches retain their real terminal.

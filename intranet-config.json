@@ -1,0 +1,17 @@
+{
+  "npmRegistry": "",
+  "pipIndexUrl": "",
+  "pipTrustedHost": "",
+  "pipCertPath": "",
+  "noProxyHosts": [
+    "127.0.0.1",
+    "localhost",
+    "::1"
+  ],
+  "disableGithubUpdate": true,
+  "updateUrl": "",
+  "createAgentPythonSandbox": true,
+  "defaultEmbeddingEndpoint": "",
+  "defaultEmbeddingModel": "",
+  "defaultEmbeddingDimension": ""
+}

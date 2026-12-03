@@ -52,7 +52,19 @@ const pluginsManifest = JSON.parse(fs.readFileSync(pluginsFile, 'utf8'))
 // families (skins) are carry.
 const seedPackages = pluginsManifest.packages ?? []
 const carryPackages = pluginsManifest.carry ?? []
+const localEnvOverrides = pluginsManifest.localEnvOverrides ?? {}
 extraPackages = [...seedPackages, ...carryPackages]
+const resolvedInstallSpecs = extraPackages.map((pkgName) => {
+  const envKey = localEnvOverrides[pkgName]
+  const localSpec = envKey && process.env[envKey] ? path.resolve(process.env[envKey].trim()) : ''
+  if (localSpec) {
+    if (!fs.existsSync(localSpec)) throw new Error(`${envKey} 指向的本地插件包不存在：${localSpec}`)
+    console.log(`using local tarball for ${pkgName}: ${localSpec}`)
+    return localSpec
+  }
+  return pkgName
+})
+const hasLocalOverride = resolvedInstallSpecs.some((spec, i) => spec !== extraPackages[i])
 if (extraPackages.length > 0) console.log(`flavor "${flavor}" seed: [${seedPackages.join(', ')}] carry: [${carryPackages.join(', ')}]`)
 
 const cross = platform !== process.platform || arch !== process.arch
@@ -65,7 +77,7 @@ const baseFlags = ['--ignore-scripts', '--no-audit', '--no-fund']
 // mode is the dsh-upgrade path (larger heap; --update-locks writes the new
 // lock back).
 const lockPath = path.join(here, 'locks', `${flavor}.package-lock.json`)
-const wantLive = updateLocks || process.env.DSH_STAGE_LIVE === '1'
+const wantLive = updateLocks || process.env.DSH_STAGE_LIVE === '1' || hasLocalOverride
 let useLock = false
 if (!wantLive && fs.existsSync(lockPath)) {
   const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
@@ -97,8 +109,8 @@ if (!useLock) {
   execSync(`npm ${['install', `@deepseek-ai/dsh@${version}`, ...baseFlags, ...crossFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
   // Step 2: preset plugin packages, at versions targeting the bundled dsh
   // release.
-  if (extraPackages.length > 0) {
-    execSync(`npm ${['install', ...extraPackages, ...baseFlags, ...crossFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
+  if (resolvedInstallSpecs.length > 0) {
+    execSync(`npm ${['install', ...resolvedInstallSpecs.map(s => JSON.stringify(s)), ...baseFlags, ...crossFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
   }
   if (updateLocks) {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true })
@@ -148,6 +160,13 @@ if (extraPackages.length > 0) {
   for (const name of seedPackages) presets.seed[name] = ver(name)
   for (const name of carryPackages) presets.carry[name] = ver(name)
   fs.writeFileSync(path.join(dir, 'preset-plugins.json'), JSON.stringify(presets, null, 2))
+}
+
+// Ship intranet-config.json inside staged runtime when present
+const intranetCfgSrc = path.join(here, 'intranet-config.json')
+if (fs.existsSync(intranetCfgSrc)) {
+  fs.copyFileSync(intranetCfgSrc, path.join(dir, 'intranet-config.json'))
+  console.log('bundled intranet-config.json into staged runtime')
 }
 
 // ---- bundled CLI tooling ----
@@ -210,6 +229,7 @@ const PROSE_MD = /^(readme|changelog|changes|history|contributing|security|code_
 const JUNK_DIRS = new Set(['test', 'tests', '__tests__', 'docs', 'example', 'examples', '.github'])
 let pruned = 0
 const isDeepseek = p => p.split(path.sep).includes('@deepseek-ai')
+const isProtectedPlugin = p => p.split(path.sep).includes('dsh-personal-knowledge')
 // Plugin packages keep their prose too: a plugin's README is user-facing.
 const pluginRoots = new Set([...extraPackages, ...desktopPluginNames].map(n => path.join(nm, ...n.split('/'))))
 const inPluginPkg = (p) => { for (const root of pluginRoots) if (p === root || p.startsWith(root + path.sep)) return true; return false }
@@ -219,8 +239,10 @@ const countFiles = (p) => {
   return n
 }
 const walk = (p) => {
+  if (isProtectedPlugin(p)) return
   for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
     const full = path.join(p, entry.name)
+    if (isProtectedPlugin(full)) continue
     if (entry.isDirectory()) {
       if (JUNK_DIRS.has(entry.name) && !isDeepseek(full) && fs.existsSync(path.join(p, 'package.json'))) {
         pruned += countFiles(full)

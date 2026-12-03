@@ -1,15 +1,16 @@
 {
-  "name": "deepseek-harness-desktop",
-  "productName": "DeepSeek Harness",
-  "version": "0.1.6",
-  "description": "Desktop shell for DeepSeek Harness (dsh) — unofficial packaging of the dsh web UI",
+  "name": "deepseek-harness-mpowerbot",
+  "productName": "DeepSeek Harness mPowerBot",
+  "version": "0.1.6-mpowerbot.1",
+  "description": "Intranet Desktop shell for DeepSeek Harness (dsh) with preset mPowerBot Personal Knowledge Assistant",
   "main": "main.js",
   "license": "MIT",
-  "author": "DeepSeek Harness community build",
+  "author": "LinNorthsea (forked from Onenightcarnival/deepseek-harness-desktop)",
   "scripts": {
     "start": "electron .",
     "stage": "node stage-dsh.mjs",
     "dist": "electron-builder",
+    "test:intranet": "node --test test/intranet-hooks.test.mjs",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "format": "oxlint -c .oxlintrc.format.json --fix --quiet || oxlint -c .oxlintrc.format.json --fix",
@@ -24,14 +25,15 @@
     "semver": "^7.8.5"
   },
   "build": {
-    "appId": "ai.deepseek.harness.desktop",
-    "productName": "DeepSeek Harness",
+    "appId": "ai.deepseek.harness.mpowerbot",
+    "productName": "DeepSeek Harness mPowerBot",
     "electronLanguages": [
       "en-US",
       "zh-CN"
     ],
     "files": [
       "main.js",
+      "intranet-runtime.js",
       "desktop-i18n.js",
       "splash.js",
       "runtime.js",
@@ -57,13 +59,8 @@
     "asar": true,
     "npmRebuild": false,
     "afterPack": "./afterPack.js",
-    "publish": {
-      "provider": "github",
-      "owner": "Onenightcarnival",
-      "repo": "deepseek-harness-desktop"
-    },
     "win": {
-      "requestedExecutionLevel": "requireAdministrator",
+      "requestedExecutionLevel": "asInvoker",
       "target": [
         {
           "target": "nsis",
@@ -76,10 +73,11 @@
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "shortcutName": "DeepSeek Harness",
-      "artifactName": "DeepSeek-Harness-Setup-${version}-win-${arch}.${ext}",
+      "shortcutName": "DeepSeek Harness mPowerBot",
+      "artifactName": "DeepSeek-Harness-mPowerBot-Setup-${version}-win-${arch}.${ext}",
       "include": "build/installer.nsh",
       "differentialPackage": false
     },
@@ -113,10 +111,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/deepseek-ai/deepseek-harness.git"
+    "url": "https://github.com/LinNorthsea/deepseek-harness-mpowerbot.git"
   },
   "packageManager": "npm@10.9.3",
-  "updateRepo": "Onenightcarnival/deepseek-harness-desktop",
+  "updateRepo": "",
   "dependencies": {
     "electron-updater": "^6.8.9"
   }

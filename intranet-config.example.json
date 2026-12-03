@@ -1,0 +1,18 @@
+{
+  "npmRegistry": "https://npm.corp.internal/",
+  "pipIndexUrl": "https://pypi.corp.internal/simple",
+  "pipTrustedHost": "pypi.corp.internal",
+  "pipCertPath": "",
+  "noProxyHosts": [
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "*.corp.internal"
+  ],
+  "disableGithubUpdate": true,
+  "updateUrl": "http://dsh-releases.corp.internal/mpowerbot/",
+  "createAgentPythonSandbox": true,
+  "defaultEmbeddingEndpoint": "https://embed.corp.internal/v1",
+  "defaultEmbeddingModel": "BAAI/bge-m3",
+  "defaultEmbeddingDimension": "1024"
+}

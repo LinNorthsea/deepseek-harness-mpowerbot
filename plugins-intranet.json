@@ -1,0 +1,8 @@
+{
+  "packages": [
+    "dsh-personal-knowledge"
+  ],
+  "localEnvOverrides": {
+    "dsh-personal-knowledge": "MPOWERBOT_TGZ"
+  }
+}
