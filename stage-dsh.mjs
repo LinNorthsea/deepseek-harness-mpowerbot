@@ -28,13 +28,7 @@ const updateLocks = process.argv.includes('--update-locks')
 const platform = argv[0] ?? process.platform
 const arch = argv[1] ?? process.arch
 const key = `${platform}-${arch}`
-const version = process.env.DSH_VERSION ?? 'latest'
 const dir = path.join(here, 'staging', key, 'dsh')
-
-console.log(`staging @deepseek-ai/dsh@${version} for ${key} -> ${dir}`)
-fs.rmSync(dir, { recursive: true, force: true })
-fs.mkdirSync(dir, { recursive: true })
-fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'dsh-runtime', private: true }, null, 2))
 
 // --ignore-scripts: every native dep (node-pty, sharp via @img/*, koffi via
 // @koromix/*) ships prebuilt binaries selected by npm's os/cpu fields.
@@ -47,11 +41,19 @@ if (!fs.existsSync(pluginsFile)) {
   throw new Error(`flavor "${flavor}" 对应的插件清单不存在：${pluginsFile}`)
 }
 const pluginsManifest = JSON.parse(fs.readFileSync(pluginsFile, 'utf8'))
+const version = process.env.DSH_VERSION ?? pluginsManifest.dshVersion ?? 'latest'
+
+console.log(`staging @deepseek-ai/dsh@${version} for ${key} -> ${dir}`)
+fs.rmSync(dir, { recursive: true, force: true })
+fs.mkdirSync(dir, { recursive: true })
+fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'dsh-runtime', private: true }, null, 2))
+
 // "packages": seeded into the user profile (activated). "carry": installed
 // and registered only; activation stays with the user. Mutually exclusive
 // families (skins) are carry.
 const seedPackages = pluginsManifest.packages ?? []
 const carryPackages = pluginsManifest.carry ?? []
+const pinnedVersions = pluginsManifest.pinnedVersions ?? {}
 const localEnvOverrides = pluginsManifest.localEnvOverrides ?? {}
 extraPackages = [...seedPackages, ...carryPackages]
 const resolvedInstallSpecs = extraPackages.map((pkgName) => {
@@ -62,7 +64,8 @@ const resolvedInstallSpecs = extraPackages.map((pkgName) => {
     console.log(`using local tarball for ${pkgName}: ${localSpec}`)
     return localSpec
   }
-  return pkgName
+  const pinned = pinnedVersions[pkgName]
+  return pinned ? `${pkgName}@${pinned}` : pkgName
 })
 const hasLocalOverride = resolvedInstallSpecs.some((spec, i) => spec !== extraPackages[i])
 if (extraPackages.length > 0) console.log(`flavor "${flavor}" seed: [${seedPackages.join(', ')}] carry: [${carryPackages.join(', ')}]`)
@@ -104,13 +107,14 @@ if (!wantLive && fs.existsSync(lockPath)) {
 
 if (!useLock) {
   // Larger heap for arborist's backtracking. Locks remain the default path.
+  // --force matches the lockfile path so transitive legacy peer ranges (e.g. dsh-client-runtime) do not block staging.
   const liveEnv = { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=6144`.trim() }
+  const liveFlags = [...baseFlags, '--force', ...crossFlags]
   // Step 1: dsh itself.
-  execSync(`npm ${['install', `@deepseek-ai/dsh@${version}`, ...baseFlags, ...crossFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
-  // Step 2: preset plugin packages, at versions targeting the bundled dsh
-  // release.
+  execSync(`npm ${['install', `@deepseek-ai/dsh@${version}`, ...liveFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
+  // Step 2: preset plugin packages, at pinned versions targeting the bundled dsh release.
   if (resolvedInstallSpecs.length > 0) {
-    execSync(`npm ${['install', ...resolvedInstallSpecs.map(s => JSON.stringify(s)), ...baseFlags, ...crossFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
+    execSync(`npm ${['install', ...resolvedInstallSpecs.map(s => JSON.stringify(s)), ...liveFlags].join(' ')}`, { cwd: dir, stdio: 'inherit', env: liveEnv })
   }
   if (updateLocks) {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true })

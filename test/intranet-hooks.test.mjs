@@ -136,8 +136,15 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     assert.ok(intranetPlugins.packages.includes('dsh-personal-knowledge'), 'plugins-intranet.json must include dsh-personal-knowledge')
     assert.ok(!intranetPlugins.packages.includes('@linxin666/dsh-ssh'), 'plugins-intranet.json must exclude @linxin666/dsh-ssh')
     assert.ok((intranetPlugins.carry || []).includes('@huanlin/dsh-plugin-better-locale'), 'plugins-intranet.json must carry better-locale')
+    assert.equal(intranetPlugins.dshVersion, '0.2.2-rc.5', 'plugins-intranet.json must pin compatible dshVersion')
+    assert.equal(intranetPlugins.pinnedVersions?.['@linxin666/dsh-client-ui-task-board'], '0.4.21', 'task-board must be pinned to 0.4.21 compatible with dsh 0.2.2-rc.5')
+    assert.equal(intranetPlugins.pinnedVersions?.['dsh-better-sidebar'], '0.33.0')
+    assert.equal(intranetPlugins.pinnedVersions?.['@huanlin/dsh-plugin-better-locale'], '0.1.0')
     const stageSrc = readFileSync('stage-dsh.mjs', 'utf8')
     assert.match(stageSrc, /process\.env\.DSH_FLAVOR\s*\|\|\s*'intranet'/, 'stage-dsh.mjs must default DSH_FLAVOR to intranet')
+    assert.match(stageSrc, /pluginsManifest\.dshVersion/, 'stage-dsh.mjs must honor pinned dshVersion')
+    assert.match(stageSrc, /pinnedVersions\[pkgName\]/, 'stage-dsh.mjs must honor pinnedVersions for preset plugins')
+    assert.match(stageSrc, /liveFlags\s*=\s*\[\.\.\.baseFlags,\s*'--force'/, 'stage-dsh.mjs live install must pass --force')
 
     // R03: NSIS installer must NEVER use global taskkill /IM across instances
     const nshSrc = readFileSync(join('build', 'installer.nsh'), 'utf8')

@@ -1,7 +1,7 @@
 {
   "name": "deepseek-harness-mpowerbot",
   "productName": "DeepSeek Harness mPowerBot",
-  "version": "0.2.14-mpowerbot.3",
+  "version": "0.2.14-mpowerbot.4",
   "description": "Intranet Desktop shell for DeepSeek Harness (dsh) with preset mPowerBot Personal Knowledge Assistant",
   "main": "main.js",
   "license": "MIT",

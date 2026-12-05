@@ -1,4 +1,5 @@
 {
+  "dshVersion": "0.2.2-rc.5",
   "packages": [
     "@linxin666/dsh-client-ui-task-board",
     "dsh-better-sidebar",
@@ -7,6 +8,11 @@
   "carry": [
     "@huanlin/dsh-plugin-better-locale"
   ],
+  "pinnedVersions": {
+    "@linxin666/dsh-client-ui-task-board": "0.4.21",
+    "dsh-better-sidebar": "0.33.0",
+    "@huanlin/dsh-plugin-better-locale": "0.1.0"
+  },
   "localEnvOverrides": {
     "dsh-personal-knowledge": "MPOWERBOT_TGZ"
   }
