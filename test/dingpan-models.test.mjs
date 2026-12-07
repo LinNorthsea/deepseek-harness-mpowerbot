@@ -12,7 +12,8 @@ import { openStateStore } from '../plugins/dsh-plugin-dingpan-models/src/state-s
 import { createRenewalScheduler } from '../plugins/dsh-plugin-dingpan-models/src/scheduler.js'
 import { redactSecret, syncAppliedCredentials } from '../plugins/dsh-plugin-dingpan-models/src/sync-engine.js'
 import { apply as applyHost, createDingpanService } from '../plugins/dsh-plugin-dingpan-models/src/host.js'
-import { syncMpowerBotEmbedding } from '../plugins/dsh-plugin-dingpan-models/adapters/dsh-model-writer.mjs'
+import { getCordisService, syncMpowerBotEmbedding } from '../plugins/dsh-plugin-dingpan-models/adapters/dsh-model-writer.mjs'
+import { loadSessionCookies, saveSessionCookies } from '../plugins/dsh-plugin-dingpan-models/src/cookie-store.js'
 import { applyAndFetchCredentials as mockDriver } from '../plugins/dsh-plugin-dingpan-models/adapters/portal-driver.mock.mjs'
 
 const MODELS = JSON.parse(
@@ -298,6 +299,10 @@ test('Dingpan v2.0 minimalist client UI renders 3 rows + one-click apply + renew
   const main = registered.find(r => r.meta.name === 'main')
   assert.equal(nav.meta.label, '鼎磐模型')
   assert.equal(main.meta.key, 'dingpan-models')
+  // Issue AM: Sidebar icon uses plain theme-following style (no blue background / white badge)
+  const iconEl = nav.comp({})
+  assert.equal(iconEl.props.style.background, 'transparent')
+  assert.equal(iconEl.props.style.color, 'currentColor')
 
   const text = textOf(main.comp({}))
   assert.match(text, /Deepseek-V4-Flash/)
@@ -342,4 +347,45 @@ test('Vendored playwright-core tarball extracts offline with zero dependencies a
 
   const pw = await import(pathToFileURL(join(pwRoot, 'index.mjs')).href)
   assert.equal(typeof pw.chromium?.launchPersistentContext, 'function', 'playwright-core chromium.launchPersistentContext must be callable offline')
+})
+
+test('Issues AJ, AK, AH: system CA enabled in main.js, W3 session cookies round-trip encrypted, and getCordisService avoids undeclared inject throws', async t => {
+  // AJ: main.js enables system CA for DSH server & descendant Node processes
+  const mainSrc = readFileSync(new URL('../main.js', import.meta.url), 'utf8')
+  assert.match(mainSrc, /NODE_USE_SYSTEM_CA/, 'main.js must enable NODE_USE_SYSTEM_CA')
+  assert.match(mainSrc, /'--use-system-ca'/, 'main.js must pass --use-system-ca to DSH child processes')
+
+  // AK: DPAPI-encrypted W3 session cookie store preserves session cookies (expires=-1) with zero plaintext on disk
+  const dir = mkdtempSync(join(tmpdir(), 'dp-cookies-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cookieFile = join(dir, 'w3-session-cookies.dpapi.json')
+  const fakeProtect = async buf => Buffer.from('DPAPI:' + buf.toString('base64'), 'utf8')
+  const fakeUnprotect = async buf => Buffer.from(buf.toString('utf8').replace(/^DPAPI:/, ''), 'base64')
+
+  const saved = await saveSessionCookies(cookieFile, [
+    { name: 'W3_SESSION', value: 'secret-sso-token-xyz', domain: '.corp.internal', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+  ], { protectFn: fakeProtect })
+  assert.equal(saved.saved, true)
+  assert.equal(saved.count, 1)
+  const raw = readFileSync(cookieFile, 'utf8')
+  assert.doesNotMatch(raw, /secret-sso-token-xyz/, 'Encrypted cookie file must never contain plaintext cookie value')
+
+  const restored = await loadSessionCookies(cookieFile, { unprotectFn: fakeUnprotect })
+  assert.equal(restored.length, 1)
+  assert.equal(restored[0].name, 'W3_SESSION')
+  assert.equal(restored[0].value, 'secret-sso-token-xyz')
+  assert.equal('expires' in restored[0], false, 'Session cookies (expires=-1) omit expires for Playwright addCookies')
+
+  // AH: getCordisService uses ctx.get(name) and never triggers direct undeclared property getter
+  const fakeCredSvc = { set: () => {} }
+  const strictCordisCtx = new Proxy({
+    get: name => (name === 'credentials' ? fakeCredSvc : undefined),
+  }, {
+    get(target, prop) {
+      if (prop === 'credentials') throw new Error('cannot get property "credentials" without inject')
+      return target[prop]
+    },
+  })
+  assert.equal(getCordisService(strictCordisCtx, 'credentials'), fakeCredSvc)
+  assert.equal(getCordisService(strictCordisCtx, 'nonexistent'), null)
 })

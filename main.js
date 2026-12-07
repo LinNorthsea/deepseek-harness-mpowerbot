@@ -307,6 +307,7 @@ function withNodePreloadEnv(env) {
     const inject = `--require "${args[1].replace(/\\/g, '/')}"`
     env.NODE_OPTIONS = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ${inject}` : inject
   }
+  env.NODE_USE_SYSTEM_CA = env.NODE_USE_SYSTEM_CA || '1'
   return env
 }
 
@@ -1115,6 +1116,8 @@ async function startServer() {
     env.DSHDESKTOP_LOG_FILE = logFile()
     env.PYTHONUTF8 = '1'
     env.PYTHONIOENCODING = 'utf-8'
+    // Issue AJ: Trust Windows/OS enterprise root CAs for intranet HTTPS model endpoints (e.g. Dingpan).
+    env.NODE_USE_SYSTEM_CA = env.NODE_USE_SYSTEM_CA || '1'
     // Electron-specific vars must not leak into the node child.
     delete env.ELECTRON_NO_ATTACH_CONSOLE
     // Expose the bundled dsh/pnpm CLI launchers to the server and its
@@ -1148,7 +1151,7 @@ async function startServer() {
     // Order: the dsh launcher consumes only its own leading flags
     // (--profile/--patch); app flags (--no-open/--port) come after.
     // fd 3: Node IPC channel for the directory picker and activity plugins.
-    serverProc = spawn(process.execPath, ['--expose-internals', ...nodePreloadArgs(), entry, 'web', ...desktopPatchArgs(), ...pickerPatchArgs(), '--no-open', '--port', '0'], {
+    serverProc = spawn(process.execPath, ['--expose-internals', '--use-system-ca', ...nodePreloadArgs(), entry, 'web', ...desktopPatchArgs(), ...pickerPatchArgs(), '--no-open', '--port', '0'], {
       env,
       cwd: app.getPath('home'),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -1450,8 +1453,8 @@ function buildMenu() {
 async function runDshCli(args) {
   return new Promise((resolve) => {
     const binDir = writeCliLaunchers()
-    const child = spawn(process.execPath, ['--expose-internals', ...nodePreloadArgs(), dshEntry(), ...args], {
-      env: prependEnvPath(withNodePreloadEnv(withProxyEnv({ ...process.env, ELECTRON_RUN_AS_NODE: '1' })), binDir, path.delimiter),
+    const child = spawn(process.execPath, ['--expose-internals', '--use-system-ca', ...nodePreloadArgs(), dshEntry(), ...args], {
+      env: prependEnvPath(withNodePreloadEnv(withProxyEnv({ ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA || '1' })), binDir, path.delimiter),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })

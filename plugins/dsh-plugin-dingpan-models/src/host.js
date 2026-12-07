@@ -46,6 +46,7 @@ export function createDingpanService({
 }) {
   const stateDir = join(dshHome, 'dingpan-models')
   const profileDir = join(stateDir, 'edge-profile')
+  const cookieStorePath = join(stateDir, 'w3-session-cookies.dpapi.json')
   const store = openStateStore(stateDir, modelsConfig.models, { nowFn })
 
   let applying = false
@@ -103,6 +104,7 @@ export function createDingpanService({
           models: modelsConfig.models,
           portalUrl: modelsConfig.portalUrl,
           profileDir,
+          cookieStorePath,
           headless,
           reason,
         })

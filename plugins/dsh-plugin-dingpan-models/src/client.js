@@ -87,11 +87,13 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    // Issue AM: Plain theme-following sidebar icon (no blue background / white text badge).
     function SidebarIcon() {
       return h('span', {
         style: {
-          width: 18, height: 18, borderRadius: 5, background: '#2563eb', color: '#ffffff',
-          fontSize: 11, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          width: 18, height: 18, color: 'currentColor', background: 'transparent',
+          fontSize: 13, fontWeight: 600, lineHeight: '18px',
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
         },
       }, '鼎')
     }

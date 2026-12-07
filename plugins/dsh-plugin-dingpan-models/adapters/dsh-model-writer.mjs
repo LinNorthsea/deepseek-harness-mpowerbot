@@ -86,21 +86,47 @@ export async function syncMpowerBotEmbedding({ embedding, sharedApiKey, dshHome,
 }
 
 /**
+ * Issue AH: Cordis throws `cannot get property "<name>" without inject` when accessing optional
+ * services via direct property lookup (`ctx.credentials`). Always resolve optional services via
+ * Cordis's named lookup (`ctx.get(serviceName)`) so plugins remain decoupled and crash-free.
+ */
+export function getCordisService(ctx, serviceName) {
+  if (!ctx || !serviceName) return null
+  try {
+    if (typeof ctx.get === 'function') {
+      const svc = ctx.get(serviceName)
+      if (svc != null) return svc
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof ctx.root?.get === 'function') {
+      const svc = ctx.root.get(serviceName)
+      if (svc != null) return svc
+    }
+  } catch { /* ignore */ }
+  return null
+}
+
+/**
  * INTRANET ADAPTER BOUNDARY (DSH LLM / VL Model Registration):
  * Upsert LLM & VL models (each with its own Base URL + sharedApiKey) into DSH's global model config,
  * matching the intranet `dsh-hw-llm-adapter` plugin's write mechanism.
  *
  * Default outer-net implementation persists non-secret model metadata under
  * `<DSH_HOME>/dingpan-models/synced-dsh-models.json` (NEVER writing plaintext key!).
- * Intranet Agent: wire the actual DSH provider registration call inside the marked block below.
+ * Intranet Agent: wire the actual DSH provider registration call inside the marked block below,
+ * using `getCordisService(ctx, 'credentials')` / `getCordisService(ctx, 'configEditor')` instead of
+ * direct property access on `ctx` (Issue AH).
  */
 export async function upsertDshModels({ models, sharedApiKey, dshHome, ctx }) {
   // ==================== INTRANET_DSH_MODEL_WRITER (START) ====================
   // 参考内网已有插件 `dsh-hw-llm-adapter`，将 `models`（每个模型含 role/name/modelId/baseUrl/supportsImage）
-  // 与 `sharedApiKey` 写入 DSH 的模型提供方配置（或通过 ctx.llm / DSH provider 配置文件热生效）。
+  // 与 `sharedApiKey` 写入 DSH 的模型提供方配置（或通过 `getCordisService(ctx, ...)` 热生效）。
+  // 注意（Issue AH）：严禁直接属性访问 `ctx.credentials` 等未声明 inject 的服务，统一使用 `getCordisService(ctx, name)`。
   // 严禁将 sharedApiKey 写入日志或任何普通非受保护文件。
   void sharedApiKey
   void ctx
+  void getCordisService
   // ===================== INTRANET_DSH_MODEL_WRITER (END) =====================
 
   const receiptPath = join(dshHome, 'dingpan-models', 'synced-dsh-models.json')
