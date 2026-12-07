@@ -123,6 +123,22 @@ if (!useLock) {
   }
 }
 
+// ---- bundled @openviking/dsh-memory-plugin (Issue B) ----
+// When dsh-personal-knowledge is installed from a local .tgz, npm does not resolve nested relative
+// `file:./offline/plugins/openviking-dsh-memory-plugin-*.tgz` dependencies. Extract it offline directly
+// (it has zero runtime dependencies) so the official memory plugin is always present in staged runtimes.
+const ovPluginDest = path.join(dir, 'node_modules', '@openviking', 'dsh-memory-plugin')
+const pkOfflinePluginsDir = path.join(dir, 'node_modules', 'dsh-personal-knowledge', 'offline', 'plugins')
+if (!fs.existsSync(path.join(ovPluginDest, 'package.json')) && fs.existsSync(pkOfflinePluginsDir)) {
+  const ovTgz = fs.readdirSync(pkOfflinePluginsDir).sort().reverse().find(f => /^openviking-dsh-memory-plugin-.*\.tgz$/i.test(f))
+  if (ovTgz) {
+    const tgzPath = path.join(pkOfflinePluginsDir, ovTgz)
+    fs.mkdirSync(ovPluginDest, { recursive: true })
+    execSync(`tar -xzf ${JSON.stringify(tgzPath)} -C ${JSON.stringify(ovPluginDest)} --strip-components=1`, { stdio: 'inherit' })
+    console.log(`staged bundled @openviking/dsh-memory-plugin offline from ${ovTgz}`)
+  }
+}
+
 // ---- desktop-owned plugins ----
 // Plain packages under plugins/<name>: copied into the runtime tree and
 // registered in the dsh app manifest (same closure as presets). Composed by
@@ -154,6 +170,9 @@ if (extraPackages.length > 0) {
   const appManifest = JSON.parse(fs.readFileSync(appManifestPath, 'utf8'))
   appManifest.dependencies ??= {}
   for (const name of pluginNames) appManifest.dependencies[name] ??= '*'
+  if (fs.existsSync(path.join(dir, 'node_modules', '@openviking', 'dsh-memory-plugin', 'package.json'))) {
+    appManifest.dependencies['@openviking/dsh-memory-plugin'] ??= '*'
+  }
   fs.writeFileSync(appManifestPath, JSON.stringify(appManifest, null, 2))
   console.log(`registered preset plugins in dsh app manifest: ${pluginNames.join(', ')}`)
 
@@ -233,7 +252,10 @@ const PROSE_MD = /^(readme|changelog|changes|history|contributing|security|code_
 const JUNK_DIRS = new Set(['test', 'tests', '__tests__', 'docs', 'example', 'examples', '.github'])
 let pruned = 0
 const isDeepseek = p => p.split(path.sep).includes('@deepseek-ai')
-const isProtectedPlugin = p => p.split(path.sep).includes('dsh-personal-knowledge')
+const isProtectedPlugin = p => {
+  const parts = p.split(path.sep)
+  return parts.includes('dsh-personal-knowledge') || parts.includes('@openviking')
+}
 // Plugin packages keep their prose too: a plugin's README is user-facing.
 const pluginRoots = new Set([...extraPackages, ...desktopPluginNames].map(n => path.join(nm, ...n.split('/'))))
 const inPluginPkg = (p) => { for (const root of pluginRoots) if (p === root || p.startsWith(root + path.sep)) return true; return false }
@@ -271,6 +293,9 @@ console.log(`pruned ${pruned} files the runtime never opens`)
 // targets) only; a linux staging run skips that assertion.
 const mustExist = [
   path.join(nm, '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+  ...(extraPackages.includes('dsh-personal-knowledge')
+    ? [path.join(nm, '@openviking', 'dsh-memory-plugin', 'package.json')]
+    : []),
   ...(platform === 'win32' || platform === 'darwin'
     ? [path.join(nm, 'node-pty', 'prebuilds', key)]
     : []),

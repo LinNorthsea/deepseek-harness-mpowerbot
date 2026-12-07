@@ -145,6 +145,8 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     assert.match(stageSrc, /pluginsManifest\.dshVersion/, 'stage-dsh.mjs must honor pinned dshVersion')
     assert.match(stageSrc, /pinnedVersions\[pkgName\]/, 'stage-dsh.mjs must honor pinnedVersions for preset plugins')
     assert.match(stageSrc, /liveFlags\s*=\s*\[\.\.\.baseFlags,\s*'--force'/, 'stage-dsh.mjs live install must pass --force')
+    assert.match(stageSrc, /openviking-dsh-memory-plugin-/, 'stage-dsh.mjs must unpack bundled @openviking/dsh-memory-plugin offline')
+    assert.match(stageSrc, /@openviking', 'dsh-memory-plugin', 'package\.json'/, 'stage-dsh.mjs must assert @openviking/dsh-memory-plugin presence')
 
     // R03: NSIS installer must NEVER use global taskkill /IM across instances
     const nshSrc = readFileSync(join('build', 'installer.nsh'), 'utf8')
