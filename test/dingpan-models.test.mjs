@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { execSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { openStateStore } from '../plugins/dsh-plugin-dingpan-models/src/state-store.js'
 import { createRenewalScheduler } from '../plugins/dsh-plugin-dingpan-models/src/scheduler.js'
@@ -318,5 +320,26 @@ test('Dingpan v2.0 minimalist client UI renders 3 rows + one-click apply + renew
   assert.match(mainSrc, /dsh-desktop:unlock-screen/)
   const stageSrc = readFileSync(new URL('../stage-dsh.mjs', import.meta.url), 'utf8')
   assert.match(stageSrc, /PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD/)
+  assert.match(stageSrc, /vendor',\s*'playwright-core'/)
   assert.match(stageSrc, /dsh-plugin-dingpan-models/)
+})
+
+test('Vendored playwright-core tarball extracts offline with zero dependencies and imports cleanly', async t => {
+  const vendorDir = fileURLToPath(new URL('../vendor/playwright-core', import.meta.url))
+  assert.ok(existsSync(vendorDir), 'vendor/playwright-core directory must exist for zero-download intranet staging')
+  const tgz = readdirSync(vendorDir).sort().reverse().find(f => /^playwright-core-.*\.tgz$/i.test(f))
+  assert.ok(tgz, 'vendor/playwright-core must contain a playwright-core-*.tgz offline tarball')
+
+  const extractDir = mkdtempSync(join(tmpdir(), 'dp-pw-vendor-'))
+  t.after(() => rmSync(extractDir, { recursive: true, force: true }))
+  const pwRoot = join(extractDir, 'playwright-core')
+  mkdirSync(pwRoot, { recursive: true })
+  execSync(`tar -xzf ${JSON.stringify(join(vendorDir, tgz))} -C ${JSON.stringify(pwRoot)} --strip-components=1`)
+
+  const pkg = JSON.parse(readFileSync(join(pwRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.name, 'playwright-core')
+  assert.equal(Object.keys(pkg.dependencies || {}).length, 0, 'playwright-core must have zero runtime npm dependencies')
+
+  const pw = await import(pathToFileURL(join(pwRoot, 'index.mjs')).href)
+  assert.equal(typeof pw.chromium?.launchPersistentContext, 'function', 'playwright-core chromium.launchPersistentContext must be callable offline')
 })

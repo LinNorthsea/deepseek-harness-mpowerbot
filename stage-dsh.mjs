@@ -150,17 +150,24 @@ for (const name of desktopPluginNames) {
   fs.rmSync(dest, { recursive: true, force: true })
   fs.cpSync(path.join(here, 'plugins', name), dest, { recursive: true })
 }
-// When dsh-plugin-dingpan-models is bundled, stage pure-Node playwright-core (0 deps, ~3 MB compressed)
-// with PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 so it drives Windows System Edge (`channel: 'msedge'`) with zero Python dependency.
+// When dsh-plugin-dingpan-models is bundled, stage pure-Node playwright-core (0 deps, ~3 MB tarball)
+// from the repo-vendored tarball (`vendor/playwright-core/playwright-core-*.tgz`) or `DINGPAN_PLAYWRIGHT_TGZ`
+// with ZERO network access so it drives Windows System Edge (`channel: 'msedge'`) with zero Python dependency.
 if (desktopPluginNames.includes('dsh-plugin-dingpan-models') && !fs.existsSync(path.join(dir, 'node_modules', 'playwright-core', 'package.json'))) {
   const pwTgzEnv = process.env.DINGPAN_PLAYWRIGHT_TGZ?.trim()
-  if (pwTgzEnv) {
-    const tgzPath = path.resolve(pwTgzEnv)
+  const vendorPwDir = path.join(here, 'vendor', 'playwright-core')
+  const vendoredPwTgz = fs.existsSync(vendorPwDir)
+    ? fs.readdirSync(vendorPwDir).sort().reverse().find(f => /^playwright-core-.*\.tgz$/i.test(f))
+    : null
+  const tgzPath = pwTgzEnv
+    ? path.resolve(pwTgzEnv)
+    : (vendoredPwTgz ? path.join(vendorPwDir, vendoredPwTgz) : '')
+  if (tgzPath) {
     if (!fs.existsSync(tgzPath)) throw new Error(`DINGPAN_PLAYWRIGHT_TGZ 指向的文件不存在：${tgzPath}`)
     const pwDest = path.join(dir, 'node_modules', 'playwright-core')
     fs.mkdirSync(pwDest, { recursive: true })
     execSync(`tar -xzf ${JSON.stringify(tgzPath)} -C ${JSON.stringify(pwDest)} --strip-components=1`, { stdio: 'inherit' })
-    console.log(`staged playwright-core offline from ${tgzPath}`)
+    console.log(`staged playwright-core offline (zero-download) from ${tgzPath}`)
   } else {
     const pwSpec = 'playwright-core@^1.52.0'
     console.log(`staging playwright-core for dsh-plugin-dingpan-models: ${pwSpec}`)

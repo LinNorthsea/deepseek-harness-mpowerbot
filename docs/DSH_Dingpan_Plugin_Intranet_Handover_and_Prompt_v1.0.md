@@ -1,12 +1,12 @@
 # DSH 鼎磐模型插件（`dsh-plugin-dingpan-models`）内网 Agent 交接指南与执行 Prompt（v1.0）
 
-- **对应基线版本**：`deepseek-harness-mpowerbot` 分支 `intranet` Tag `v0.2.14-mpowerbot.6`
+- **对应基线版本**：`deepseek-harness-mpowerbot` 分支 `intranet` Tag `v0.2.14-mpowerbot.7`
 - **参考设计规范**：[DSH_Dingpan_Model_Plugin_Design_and_Visual_Spec_v2.0.md](./DSH_Dingpan_Model_Plugin_Design_and_Visual_Spec_v2.0.md)
-- **定位**：外网已完成 100% 插件框架、极简单页 UI、双保险自动续期调度器、桌面壳 `powerMonitor` 解锁唤醒、mPowerBot Embedding DPAPI 自动写入、`playwright-core` 零浏览器打包集成及 8/8 自动化测试；**内网 Agent 仅需补齐 3 个薄适配点（URL / 页面选择器 / DSH 模型写入）即可完成端到端上线**。
+- **定位**：外网已完成 100% 插件框架、极简单页 UI、双保险自动续期调度器、桌面壳 `powerMonitor` 解锁唤醒、mPowerBot Embedding DPAPI 自动写入、**仓库内置 `vendor/playwright-core/playwright-core-1.65.2.tgz`（3.08 MB 零依赖，内网全程零下载）** 及 9/9 自动化测试；**内网 Agent 仅需补齐 3 个薄适配点（URL / 页面选择器 / DSH 模型写入）即可完成端到端上线**。
 
 ---
 
-## 一、外网 `v0.2.14-mpowerbot.6` 已完成清单（无需重复开发）
+## 一、外网 `v0.2.14-mpowerbot.7` 已完成清单（无需重复开发）
 
 | 模块 | 路径 | 已完成能力 |
 |---|---|---|
@@ -17,8 +17,8 @@
 | 幂等同步引擎 | `plugins/dsh-plugin-dingpan-models/src/sync-engine.js` | 按 `(sharedApiKey + 3 模型 Base URL)` SHA-256 指纹差分，不变跳过写入，所有错误日志自动脱敏 Key |
 | 极简单页 UI | `plugins/dsh-plugin-dingpan-models/src/client.js` | 侧边栏入口 `鼎磐模型`；仅含 3 行模型状态灯 + 1 颗按钮 + 每日自动续期策略（点击即保存）+ 条件式 SSO 横幅（无多余 Tab / 无明文凭据回执 / 无假动画） |
 | mPowerBot 同步 | `plugins/dsh-plugin-dingpan-models/adapters/dsh-model-writer.mjs` | `syncMpowerBotEmbedding()` **已完整实现** Windows DPAPI CurrentUser 加密写入 `<dataRoot>/embedding-credential.dpapi.json`（`schema: 1`），无需改动 |
-| 桌面壳接入 | `desktop-patch.yml`、`main.js`、`stage-dsh.mjs` | 自动挂载插件、`powerMonitor.on('unlock-screen')` IPC 转发 `dsh-desktop:unlock-screen`、自动打包 `playwright-core`（跳过 Chromium 下载） |
-| 自动化测试 | `test/dingpan-models.test.mjs`、`test/intranet-hooks.test.mjs` | **8/8 PASS**（状态跨日、DPAPI 写入、调度器、HTTP API 鉴权/SSO 重试/零泄密、UI 渲染与壳集成） |
+| 桌面壳接入 | `desktop-patch.yml`、`main.js`、`stage-dsh.mjs`、`vendor/playwright-core/` | 自动挂载插件、`powerMonitor.on('unlock-screen')` IPC 转发 `dsh-desktop:unlock-screen`、直接从仓库内置 `vendor/playwright-core/playwright-core-1.65.2.tgz` 解包（**内网零下载**） |
+| 自动化测试 | `test/dingpan-models.test.mjs`、`test/intranet-hooks.test.mjs` | **9/9 PASS**（状态跨日、DPAPI 写入、调度器、HTTP API 鉴权/SSO 重试/零泄密、UI 渲染与壳集成、内置 `playwright-core` 离线解包与 `import()` 实测） |
 
 > **关键架构说明（零 Python 依赖）**：插件直接使用 Electron 内置 Node.js 加载 `playwright-core`，通过 `chromium.launchPersistentContext(profileDir, { channel: 'msedge' })` 驱动 Windows 预装系统 Edge。安装包仅增重 ~3 MB，首次启动即刻可用，不依赖 `mPowerBot` 稍后才创建的受管 Python。
 
@@ -51,16 +51,17 @@
 
 ---
 
-## 三、离线 / 内网 `playwright-core` 打包说明
+## 三、内网零下载 `playwright-core` 打包说明
 
-`stage-dsh.mjs` 已支持两种方式装入 `playwright-core`（均不会下载 Chromium 二进制）：
+仓库已直接内置官方校验通过（SHA-512 匹配）的零依赖离线包：`vendor/playwright-core/playwright-core-1.65.2.tgz`（3.08 MB）。
 
-1. **方式 A（内网 npm 镜像有 `playwright-core`）**：直接运行原有 `stage-dsh.mjs`，脚本会自动带 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` 安装 `playwright-core`。
-2. **方式 B（纯离线 / 镜像缺失 `playwright-core`）**：提前传入离线 tarball 环境变量：
-   ```powershell
-   $env:DINGPAN_PLAYWRIGHT_TGZ = "C:\path\to\playwright-core-1.65.2.tgz"
-   ```
-   `stage-dsh.mjs` 会直接 `tar -xzf` 解包到 `resources/dsh/node_modules/playwright-core/`，零网络请求（与 `MPOWERBOT_PLUGIN_TGZ` 机制完全一致）。
+- **默认打包（零配置、零下载）**：直接运行原有 `stage-dsh.mjs`，脚本会自动检测 `vendor/playwright-core/playwright-core-*.tgz`，直接 `tar -xzf` 解包到 `resources/dsh/node_modules/playwright-core/`，**全程不访问 npm、不下载任何浏览器二进制**；同时 `vendor/playwright-core/` 不会被重复打入 `app.asar`，最终 `Setup.exe` 仅含解包后的 `playwright-core`（压缩体积约 3 MB）。
+- **热替换测试目录一键放入**：在热替换测试阶段，直接执行一条命令解包到测试目录即可：
+  ```powershell
+  New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\mPowerBot-CleanTest\resources\dsh\node_modules\playwright-core" | Out-Null
+  tar -xzf vendor\playwright-core\playwright-core-1.65.2.tgz -C "$env:LOCALAPPDATA\Programs\mPowerBot-CleanTest\resources\dsh\node_modules\playwright-core" --strip-components=1
+  ```
+- **如需覆盖版本**：可通过环境变量 `$env:DINGPAN_PLAYWRIGHT_TGZ = "C:\path\to\other.tgz"` 覆盖默认内置包。
 
 ---
 
@@ -92,7 +93,7 @@
 ## 五、可直接复制发给内网 Agent 的执行 Prompt
 
 ```markdown
-你现在需要承接外网已发布的 `deepseek-harness-mpowerbot` `v0.2.14-mpowerbot.6`（`intranet` 分支），完成内置插件 `dsh-plugin-dingpan-models`（鼎磐模型一键申请与每日自动续期）的内网适配、真机端到端验收与发包。
+你现在需要承接外网已发布的 `deepseek-harness-mpowerbot` `v0.2.14-mpowerbot.7`（`intranet` 分支），完成内置插件 `dsh-plugin-dingpan-models`（鼎磐模型一键申请与每日自动续期）的内网适配、真机端到端验收与发包。
 
 ### 必读文件（先读取再动手）
 1. `docs/DSH_Dingpan_Model_Plugin_Design_and_Visual_Spec_v2.0.md`（v2.0 极简架构与零 Python 设计规范）
@@ -113,8 +114,8 @@
 - **安全红线**：任何情况下禁止 `console.log` 输出 `sharedApiKey`，禁止将明文 Key 写入 `state.json`、`synced-dsh-models.json` 或任何日志文件。
 
 ### 执行步骤
-1. 拉取/确认工作区已更新到 `v0.2.14-mpowerbot.6`，先运行 `node --test test/intranet-hooks.test.mjs test/dingpan-models.test.mjs` 确认基线 8/8 PASS。
-2. 补齐上述 3 个内网适配文件；如需离线 `playwright-core`，可直接使用内网 npm 镜像（`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`）或设置 `DINGPAN_PLAYWRIGHT_TGZ` 离线包。
+1. 拉取/确认工作区已更新到 `v0.2.14-mpowerbot.7`，先运行 `node --test test/intranet-hooks.test.mjs test/dingpan-models.test.mjs` 确认基线 9/9 PASS（含内置 `vendor/playwright-core/playwright-core-1.65.2.tgz` 离线解包与 `import()` 验证）。
+2. 补齐上述 3 个内网适配文件；`playwright-core` 已随仓库内置在 `vendor/playwright-core/playwright-core-1.65.2.tgz`，`stage-dsh.mjs` 会自动零下载解包，无需配置外网或 npm 镜像。
 3. 使用热替换方式在测试安装目录先跑通 `DINGPAN_MOCK=1` UI 冒烟，再关闭 Mock 进行真实内网端到端验证：
    - 首次点击「一键申请并开启自动续期」完成 W3 登录后 3 行全亮绿灯；
    - DSH 内 `Deepseek-V4-Flash` 文本对话与 `Qwen-3-VL` 识图立即可用；

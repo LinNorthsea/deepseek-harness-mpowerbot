@@ -482,6 +482,10 @@ function ensureDesktopPlugins(runtimeDir) {
     for (const name of names) {
       if (appManifest.dependencies[name] === undefined) { appManifest.dependencies[name] = '*'; changed = true }
     }
+    if (fs.existsSync(path.join(runtimeDir, 'node_modules', 'playwright-core', 'package.json')) && appManifest.dependencies['playwright-core'] === undefined) {
+      appManifest.dependencies['playwright-core'] = '*'
+      changed = true
+    }
     if (changed) fs.writeFileSync(appManifestPath, JSON.stringify(appManifest, null, 2))
   } catch (err) {
     console.error('desktop plugins not installed into runtime:', String((err && err.message) || err))
