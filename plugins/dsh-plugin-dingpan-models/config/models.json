@@ -5,24 +5,24 @@
     {
       "role": "llm",
       "roleLabel": "LLM",
-      "name": "Deepseek-V4-Flash",
+      "name": "DeepSeek-V4-Flash",
       "description": "对话与整理主力模型",
-      "aliases": ["deepseek-v4-flash", "deepseek_v4_flash"]
+      "aliases": ["Deepseek-V4-Flash", "deepseek-v4-flash", "deepseek_v4_flash"]
     },
     {
       "role": "vl",
       "roleLabel": "VL",
-      "name": "Qwen-3-VL",
+      "name": "Qwen3-VL-235B-A22B-Instruct-FP8",
       "description": "多模态视觉理解模型",
-      "aliases": ["qwen-3-vl", "qwen3-vl", "qwen_3_vl"]
+      "aliases": ["Qwen-3-VL", "qwen-3-vl", "qwen3-vl", "qwen_3_vl"]
     },
     {
       "role": "embedding",
       "roleLabel": "Embedding",
-      "name": "Qwen-3-Embedding",
+      "name": "Qwen3-Embedding-4B",
       "description": "知识库向量检索模型",
       "defaultDimension": 2560,
-      "aliases": ["qwen-3-embedding", "qwen3-embedding", "qwen3-embedding-4b"]
+      "aliases": ["Qwen-3-Embedding", "qwen-3-embedding", "qwen3-embedding", "qwen3-embedding-4b"]
     }
   ]
 }

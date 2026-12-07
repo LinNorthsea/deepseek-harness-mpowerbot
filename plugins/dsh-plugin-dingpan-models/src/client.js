@@ -149,9 +149,9 @@ window.__ModuleLoader__.load({
 
       const overall = busy || snapshot?.applying ? 'applying' : (snapshot?.overallStatus || 'idle')
       const models = snapshot?.models || [
-        { role: 'llm', roleLabel: 'LLM', name: 'Deepseek-V4-Flash', description: '对话与整理主力模型', status: 'idle' },
-        { role: 'vl', roleLabel: 'VL', name: 'Qwen-3-VL', description: '多模态视觉理解模型', status: 'idle' },
-        { role: 'embedding', roleLabel: 'Embedding', name: 'Qwen-3-Embedding', description: '知识库向量检索模型', status: 'idle' },
+        { role: 'llm', roleLabel: 'LLM', name: 'DeepSeek-V4-Flash', description: '对话与整理主力模型', status: 'idle' },
+        { role: 'vl', roleLabel: 'VL', name: 'Qwen3-VL-235B-A22B-Instruct-FP8', description: '多模态视觉理解模型', status: 'idle' },
+        { role: 'embedding', roleLabel: 'Embedding', name: 'Qwen3-Embedding-4B', description: '知识库向量检索模型', status: 'idle' },
       ]
       const policy = snapshot?.policy || { mode: 'hybrid', dailyTime: '00:01', unlockDelaySeconds: 30 }
 

@@ -66,7 +66,9 @@ export async function syncMpowerBotEmbedding({ embedding, sharedApiKey, dshHome,
   if (!embedding?.baseUrl || !sharedApiKey) return { written: false, reason: 'missing_embedding_or_key' }
   const dataRoot = resolveMpowerBotDataRoot(dshHome)
   const targetDir = dataRoot || join(dshHome, 'dingpan-models')
-  const targetFile = join(targetDir, 'embedding-credential.dpapi.json')
+  // Match intranet contract (Section 9.6): stage as pending-embedding.dpapi.json before mPowerBot initializes dataRoot,
+  // and write directly to <dataRoot>/embedding-credential.dpapi.json once mPowerBot is configured.
+  const targetFile = join(targetDir, dataRoot ? 'embedding-credential.dpapi.json' : 'pending-embedding.dpapi.json')
 
   if (process.platform !== 'win32' && protectFn === protectDpapi) {
     // Non-Windows dev/test fallback: skip DPAPI write unless test injects protectFn
@@ -77,6 +79,8 @@ export async function syncMpowerBotEmbedding({ embedding, sharedApiKey, dshHome,
   const entry = {
     schema: 1,
     endpoint: String(embedding.baseUrl).trim(),
+    model: String(embedding.modelId || embedding.name || 'Qwen3-Embedding-4B').trim(),
+    dimension: Number(embedding.dimension) || 2560,
     revision: randomUUID(),
     ciphertext: encrypted.toString('base64'),
     updatedAt: new Date().toISOString(),

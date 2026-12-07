@@ -305,9 +305,9 @@ test('Dingpan v2.0 minimalist client UI renders 3 rows + one-click apply + renew
   assert.equal(iconEl.props.style.color, 'currentColor')
 
   const text = textOf(main.comp({}))
-  assert.match(text, /Deepseek-V4-Flash/)
-  assert.match(text, /Qwen-3-VL/)
-  assert.match(text, /Qwen-3-Embedding/)
+  assert.match(text, /DeepSeek-V4-Flash/)
+  assert.match(text, /Qwen3-VL-235B-A22B-Instruct-FP8/)
+  assert.match(text, /Qwen3-Embedding-4B/)
   assert.match(text, /一键申请并开启自动续期/)
   assert.match(text, /每日自动续期策略/)
   assert.match(text, /智能混合/)
