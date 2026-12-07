@@ -30,3 +30,8 @@
 # 账号通知依赖官方账号菜单提供的服务，随其一并不挂载。
 - id: ui-account-notifications
   disabled: true
+
+# 桌面壳内置「鼎磐模型」插件（一键申请三模型并每日自动续期）。
+- insert:
+    - id: dingpan-models
+      name: dsh-plugin-dingpan-models

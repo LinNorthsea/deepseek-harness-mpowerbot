@@ -1,7 +1,7 @@
 {
   "name": "deepseek-harness-mpowerbot",
   "productName": "DeepSeek Harness mPowerBot",
-  "version": "0.2.14-mpowerbot.5",
+  "version": "0.2.14-mpowerbot.6",
   "description": "Intranet Desktop shell for DeepSeek Harness (dsh) with preset mPowerBot Personal Knowledge Assistant",
   "main": "main.js",
   "license": "MIT",
@@ -10,7 +10,7 @@
     "start": "electron .",
     "stage": "node stage-dsh.mjs",
     "dist": "electron-builder",
-    "test:intranet": "node --test test/intranet-hooks.test.mjs",
+    "test:intranet": "node --test test/intranet-hooks.test.mjs test/dingpan-models.test.mjs",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "format": "oxlint -c .oxlintrc.format.json --fix --quiet || oxlint -c .oxlintrc.format.json --fix",

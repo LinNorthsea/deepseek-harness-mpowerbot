@@ -150,11 +150,35 @@ for (const name of desktopPluginNames) {
   fs.rmSync(dest, { recursive: true, force: true })
   fs.cpSync(path.join(here, 'plugins', name), dest, { recursive: true })
 }
+// When dsh-plugin-dingpan-models is bundled, stage pure-Node playwright-core (0 deps, ~3 MB compressed)
+// with PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 so it drives Windows System Edge (`channel: 'msedge'`) with zero Python dependency.
+if (desktopPluginNames.includes('dsh-plugin-dingpan-models') && !fs.existsSync(path.join(dir, 'node_modules', 'playwright-core', 'package.json'))) {
+  const pwTgzEnv = process.env.DINGPAN_PLAYWRIGHT_TGZ?.trim()
+  if (pwTgzEnv) {
+    const tgzPath = path.resolve(pwTgzEnv)
+    if (!fs.existsSync(tgzPath)) throw new Error(`DINGPAN_PLAYWRIGHT_TGZ 指向的文件不存在：${tgzPath}`)
+    const pwDest = path.join(dir, 'node_modules', 'playwright-core')
+    fs.mkdirSync(pwDest, { recursive: true })
+    execSync(`tar -xzf ${JSON.stringify(tgzPath)} -C ${JSON.stringify(pwDest)} --strip-components=1`, { stdio: 'inherit' })
+    console.log(`staged playwright-core offline from ${tgzPath}`)
+  } else {
+    const pwSpec = 'playwright-core@^1.52.0'
+    console.log(`staging playwright-core for dsh-plugin-dingpan-models: ${pwSpec}`)
+    execSync(`npm ${['install', JSON.stringify(pwSpec), '--no-save', '--force', ...baseFlags, ...crossFlags].join(' ')}`, {
+      cwd: dir,
+      stdio: 'inherit',
+      env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' },
+    })
+  }
+}
 {
   const appManifestPath = path.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
   const appManifest = JSON.parse(fs.readFileSync(appManifestPath, 'utf8'))
   appManifest.dependencies ??= {}
   for (const name of desktopPluginNames) appManifest.dependencies[name] ??= '*'
+  if (fs.existsSync(path.join(dir, 'node_modules', 'playwright-core', 'package.json'))) {
+    appManifest.dependencies['playwright-core'] ??= '*'
+  }
   fs.writeFileSync(appManifestPath, JSON.stringify(appManifest, null, 2))
   console.log(`desktop plugins in runtime: ${desktopPluginNames.join(', ')}`)
 }
@@ -254,7 +278,7 @@ let pruned = 0
 const isDeepseek = p => p.split(path.sep).includes('@deepseek-ai')
 const isProtectedPlugin = p => {
   const parts = p.split(path.sep)
-  return parts.includes('dsh-personal-knowledge') || parts.includes('@openviking')
+  return parts.includes('dsh-personal-knowledge') || parts.includes('@openviking') || parts.includes('dsh-plugin-dingpan-models') || parts.includes('playwright-core')
 }
 // Plugin packages keep their prose too: a plugin's README is user-facing.
 const pluginRoots = new Set([...extraPackages, ...desktopPluginNames].map(n => path.join(nm, ...n.split('/'))))
@@ -295,6 +319,13 @@ const mustExist = [
   path.join(nm, '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
   ...(extraPackages.includes('dsh-personal-knowledge')
     ? [path.join(nm, '@openviking', 'dsh-memory-plugin', 'package.json')]
+    : []),
+  ...(desktopPluginNames.includes('dsh-plugin-dingpan-models')
+    ? [
+        path.join(nm, 'dsh-plugin-dingpan-models', 'src', 'host.js'),
+        path.join(nm, 'dsh-plugin-dingpan-models', 'src', 'client.js'),
+        path.join(nm, 'playwright-core', 'package.json'),
+      ]
     : []),
   ...(platform === 'win32' || platform === 'darwin'
     ? [path.join(nm, 'node-pty', 'prebuilds', key)]

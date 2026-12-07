@@ -1,0 +1,24 @@
+{
+  "name": "dsh-plugin-dingpan-models",
+  "version": "0.1.0",
+  "private": true,
+  "description": "鼎磐模型 — One-click intranet model provisioning and daily auto-renewal plugin for DeepSeek Harness mPowerBot",
+  "type": "module",
+  "main": "./src/host.js",
+  "exports": {
+    ".": "./src/host.js",
+    "./client": "./src/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": "0.2.2-rc.5"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

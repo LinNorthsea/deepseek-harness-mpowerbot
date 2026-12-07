@@ -7,7 +7,7 @@
  */
 'use strict'
 
-const { app, BrowserWindow, WebContentsView, dialog, shell, Menu, Tray, nativeImage, nativeTheme, powerSaveBlocker, ipcMain, session, net: electronNet } = require('electron')
+const { app, BrowserWindow, WebContentsView, dialog, shell, Menu, Tray, nativeImage, nativeTheme, powerMonitor, powerSaveBlocker, ipcMain, session, net: electronNet } = require('electron')
 const { spawn } = require('child_process')
 const path = require('path')
 const fs = require('fs')
@@ -2069,6 +2069,15 @@ app.whenReady().then(async () => {
   }
 
   app.on('activate', () => { showMainWindow() })
+
+  // Forward OS unlock-screen events to bundled DSH plugins (e.g. dsh-plugin-dingpan-models unlock fallback).
+  if (powerMonitor && typeof powerMonitor.on === 'function') {
+    powerMonitor.on('unlock-screen', () => {
+      if (serverProc && serverProc.connected) {
+        try { serverProc.send({ type: 'dsh-desktop:unlock-screen', at: new Date().toISOString() }) } catch { /* server gone */ }
+      }
+    })
+  }
 
   // Update checks run only from the Help menu; nothing contacts GitHub or
   // the npm registry at startup.
