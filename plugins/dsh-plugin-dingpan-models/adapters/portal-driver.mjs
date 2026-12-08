@@ -86,11 +86,12 @@ export async function applyAndFetchCredentials(options) {
     // - 完成登录或申请成功后务必调用 `await persistSessionCookies()` 保存加密 W3 Session Cookie，
     //   以保障下次后台无头静默续期在 3-4 秒内直接命中登录态。
     //
-    // 1) SSO 登录态检查：
-    //    若检测到跳转到企业 W3 / uniportal 登录页：
-    //    - headless === true 时立即返回：{ ok: false, errorCode: 'SSO_LOGIN_REQUIRED', message: '检测到跳转至 W3 登录页' }
-    //    - headless === false 时等待用户在可见 Edge 窗口完成登录（如 page.waitForURL(...)，超时 180_000ms）
-    //      登录成功后调用 `await persistSessionCookies()`。
+    // 1) SSO 登录态检查（Issue BA）：
+    //    若检测到未登录或跳转至企业 W3 / uniportal 登录页：
+    //    - headless === true 时：不要立即放弃！先打开 W3 登录页等待本机安全软件自动登录（超时 20_000ms，内网实测 4 秒完成）；
+    //      若超时仍未登录，再返回：{ ok: false, errorCode: 'SSO_LOGIN_REQUIRED', message: '检测到跳转至 W3 登录页' }
+    //    - headless === false 时：打开可见 Edge 窗口等待自动登录或人工登录（超时 180_000ms，锁屏下实测 9 秒自动完成）
+    //      登录成功后立即调用 `await persistSessionCookies()`。
     //
     // 2) 在单次会话内遍历 `models`（LLM / VL / Embedding），点击申请/续期：
     //    - 匹配名称：优先精确匹配 m.name，其次匹配 m.aliases（忽略大小写与 -/_）

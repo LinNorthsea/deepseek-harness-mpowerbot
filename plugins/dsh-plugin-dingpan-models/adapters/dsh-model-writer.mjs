@@ -75,10 +75,14 @@ export async function syncMpowerBotEmbedding({ embedding, sharedApiKey, dshHome,
     return { written: false, reason: 'non_win32', targetDir }
   }
 
-  const encrypted = await protectFn(Buffer.from(String(sharedApiKey).trim(), 'utf8'))
+  const cleanEndpoint = String(embedding.baseUrl).trim()
+  const cleanKey = String(sharedApiKey).trim()
+  // Issue AP: Match dsh-personal-knowledge/src/embedding-credential.js exact DPAPI plaintext JSON contract:
+  // `{ endpoint, key }` (NOT raw string!), verified by cross-module integration test.
+  const encrypted = await protectFn(Buffer.from(JSON.stringify({ endpoint: cleanEndpoint, key: cleanKey }), 'utf8'))
   const entry = {
     schema: 1,
-    endpoint: String(embedding.baseUrl).trim(),
+    endpoint: cleanEndpoint,
     model: String(embedding.modelId || embedding.name || 'Qwen3-Embedding-4B').trim(),
     dimension: Number(embedding.dimension) || 2560,
     revision: randomUUID(),

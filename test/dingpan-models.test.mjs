@@ -104,6 +104,11 @@ test('Dingpan sync-engine performs idempotent diff, redacts secrets, and writes 
   assert.equal(dpapiJson.schema, 1)
   assert.equal(dpapiJson.endpoint, 'http://dingpan/MaasPlatform/v1')
   assert.doesNotMatch(readFileSync(dpapiFile, 'utf8'), /sk-shared-dingpan-987654321/, 'DPAPI file must never store plaintext key')
+  // Issue AP cross-module contract check: decrypted ciphertext MUST be JSON `{ endpoint, key }` matching Core embedding-credential.js!
+  const decrypted = Buffer.from(dpapiJson.ciphertext, 'base64').toString('utf8').replace(/^ENC:/, '')
+  const parsedPayload = JSON.parse(decrypted)
+  assert.equal(parsedPayload.endpoint, 'http://dingpan/MaasPlatform/v1')
+  assert.equal(parsedPayload.key, secret)
 
   // 2) Same key & URLs -> idempotent skip!
   const s2 = await syncAppliedCredentials({ result: baseResult, prevFingerprint: s1.fingerprint, dshHome, writer })
@@ -160,11 +165,14 @@ test('Dingpan scheduler supports hybrid (00:01 + unlock fallback), unlock_only, 
   const t0 = await scheduler.tick()
   assert.equal(t0.skipped, 'before_daily_time')
 
-  // At 00:02 -> triggers headless daily_schedule, fails with SSO_LOGIN_REQUIRED -> arms pendingUnlock
+  // At 00:02 -> triggers headless daily_schedule; when SSO fails, Issue BA automatically tries visible fallback once before arming pendingUnlock
   now = new Date('2026-12-07T00:02:00+08:00')
   await scheduler.tick()
-  assert.equal(triggers.length, 1)
+  assert.equal(triggers.length, 2)
   assert.equal(triggers[0].reason, 'daily_schedule')
+  assert.equal(triggers[0].headless, true)
+  assert.equal(triggers[1].reason, 'daily_schedule_visible_fallback')
+  assert.equal(triggers[1].headless, false)
   assert.equal(store.readRaw().pendingUnlock, true)
 
   // Morning screen unlock -> schedules delayed retry (30s) and succeeds!
@@ -174,8 +182,8 @@ test('Dingpan scheduler supports hybrid (00:01 + unlock fallback), unlock_only, 
   assert.equal(u1.scheduled, true)
   assert.equal(u1.delayMs, 30_000)
   await queuedTimer.fn()
-  assert.equal(triggers.length, 2)
-  assert.equal(triggers[1].reason, 'unlock_fallback')
+  assert.equal(triggers.length, 3)
+  assert.equal(triggers[2].reason, 'unlock_fallback')
   assert.equal(store.readRaw().pendingUnlock, false)
 
   // Subsequent unlock on the same day -> skipped (already fresh today!)
@@ -388,4 +396,27 @@ test('Issues AJ, AK, AH: system CA enabled in main.js, W3 session cookies round-
   })
   assert.equal(getCordisService(strictCordisCtx, 'credentials'), fakeCredSvc)
   assert.equal(getCordisService(strictCordisCtx, 'nonexistent'), null)
+})
+
+test('Issue AU: intranet-runtime exports Windows enterprise CA bundle and injects SSL_CERT_FILE/REQUESTS_CA_BUNDLE for OpenViking Python', async t => {
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const { applyIntranetServerEnv } = require('../intranet-runtime.js')
+
+  const work = mkdtempSync(join(tmpdir(), 'dp-ca-au-'))
+  t.after(() => rmSync(work, { recursive: true, force: true }))
+  const fakePem = '-----BEGIN CERTIFICATE-----\nMIIFAKEENTERPRISECA==\n-----END CERTIFICATE-----\n'.repeat(100)
+  const env = {}
+  const res = applyIntranetServerEnv(env, {
+    runtimeDir: work,
+    userDataDir: work,
+    platform: 'win32',
+    exportCaFn: () => fakePem,
+  })
+  assert.ok(res.caBundlePath && existsSync(res.caBundlePath), 'Must materialize enterprise-ca-bundle.pem')
+  assert.equal(env.SSL_CERT_FILE, res.caBundlePath)
+  assert.equal(env.REQUESTS_CA_BUNDLE, res.caBundlePath)
+  assert.equal(env.CURL_CA_BUNDLE, res.caBundlePath)
+  assert.equal(env.PIP_CERT, res.caBundlePath)
+  assert.equal(env.NODE_EXTRA_CA_CERTS, res.caBundlePath)
 })

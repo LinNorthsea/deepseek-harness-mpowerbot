@@ -43,7 +43,13 @@ export function createRenewalScheduler({
       return { skipped: 'already_fresh_today' }
     }
     try {
-      return await onTrigger({ reason, headless: true })
+      // Issue BA: Try silent headless first (which also attempts 4s W3 auto-login); if SSO still requires
+      // a visible browser window, automatically fall back once to headless=false (verified working even on lock screen).
+      const first = await onTrigger({ reason, headless: true })
+      if (first && first.ok === false && first.errorCode === 'SSO_LOGIN_REQUIRED' && !disposed) {
+        return await onTrigger({ reason: `${reason}_visible_fallback`, headless: false })
+      }
+      return first
     } catch (err) {
       logger?.warn?.('dingpan-models: scheduled renewal error', err)
       return { ok: false, error: err?.message || String(err) }
