@@ -129,6 +129,8 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     assert.match(mainSrc, /DSH_DESKTOP_USER_DATA/, 'main.js must support DSH_DESKTOP_USER_DATA override')
     assert.match(mainSrc, /DSH_HOME:\s*dshHomeDir\(\)/, 'main.js must propagate isolated DSH_HOME to DSH server and CLI')
     assert.match(mainSrc, /从原 DSH 导入历史会话/, 'main.js must expose menu action to import legacy DSH sessions')
+    assert.match(mainSrc, /redactLogTokens/, 'main.js must redact session tokens before writing to dsh-server.log (Issue BJ)')
+    assert.doesNotMatch(mainSrc, /if\s*\(logStream\)\s*logStream\.write\(text\)/, 'main.js must never write raw unredacted stdout chunks directly to dsh-server.log (Issue BJ)')
     assert.doesNotMatch(mainSrc, /path\.join\(app\.getPath\('home'\),\s*'\.dsh'/, 'main.js must never hardcode ~/.dsh bypassing DSH_HOME')
 
     // R08 + Full Isolation: Default DSH_HOME is isolated ~/.dsh-mpowerbot while still honoring explicit DSH_HOME env override

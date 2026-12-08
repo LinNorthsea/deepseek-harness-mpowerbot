@@ -1167,18 +1167,45 @@ async function startServer() {
     const lf = logFile()
     const logStream = lf ? fs.createWriteStream(lf, { flags: 'w' }) : null
 
+    // Issue BJ: Redact session tokens & bearer credentials before writing to dsh-server.log
+    // (buffer by line so a token split across stdout chunks is still redacted completely),
+    // while keeping in-memory `tail` intact for READY_RE so Electron loads normally.
+    const redactLogTokens = (text) => String(text || '')
+      .replace(/([?&]token=)[^\s&"'<>]+/gi, '$1[REDACTED]')
+      .replace(/((?:Bearer|Authorization:\s*Bearer)\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    let logLineBuf = ''
+    const flushLogLines = (final = false) => {
+      if (!logStream || !logLineBuf) return
+      if (final) {
+        logStream.write(redactLogTokens(logLineBuf))
+        logLineBuf = ''
+        return
+      }
+      const nl = logLineBuf.lastIndexOf('\n')
+      if (nl >= 0) {
+        logStream.write(redactLogTokens(logLineBuf.slice(0, nl + 1)))
+        logLineBuf = logLineBuf.slice(nl + 1)
+      } else if (logLineBuf.length > 4096) {
+        logStream.write(redactLogTokens(logLineBuf))
+        logLineBuf = ''
+      }
+    }
+
     let settled = false
     let tail = ''
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true
-        reject(new Error(`dsh server did not become ready within ${STARTUP_TIMEOUT_MS / 1000}s.\nLast output:\n${tail.slice(-2000)}`))
+        reject(new Error(`dsh server did not become ready within ${STARTUP_TIMEOUT_MS / 1000}s.\nLast output:\n${redactLogTokens(tail.slice(-2000))}`))
       }
     }, STARTUP_TIMEOUT_MS)
 
     const onChunk = (text) => {
       tail = (tail + text).slice(-8000)
-      if (logStream) logStream.write(text)
+      if (logStream) {
+        logLineBuf += text
+        flushLogLines(false)
+      }
       if (!settled) {
         const m = READY_RE.exec(tail)
         if (m) {
@@ -1192,7 +1219,7 @@ async function startServer() {
     // Each pipe retains partial UTF-8 characters until the next data chunk.
     serverProc.stdout.setEncoding('utf8').on('data', onChunk)
     serverProc.stderr.setEncoding('utf8').on('data', onChunk)
-    serverProc.once('close', () => logStream?.end())
+    serverProc.once('close', () => { flushLogLines(true); logStream?.end() })
 
     serverProc.on('exit', (code) => {
       // a late exit of an already-replaced process leaves the current one
@@ -1201,7 +1228,7 @@ async function startServer() {
       if (!settled) {
         settled = true
         clearTimeout(timer)
-        reject(new Error(`dsh server exited early (code ${code}).\nOutput:\n${tail.slice(-2000)}`))
+        reject(new Error(`dsh server exited early (code ${code}).\nOutput:\n${redactLogTokens(tail.slice(-2000))}`))
       } else if (!quitting && !restartingServer && serverProc === null) {
         // Server died while the app is open.
         if (mainWindow && !mainWindow.isDestroyed()) {
