@@ -91,10 +91,16 @@ function pnpmRegistryFlag(config) {
   return `--config.registry=${config.npmRegistry}`
 }
 
+const DEFAULT_ISOLATED_DSH_DIR = '.dsh-mpowerbot'
+
 function resolveDshHome(homeDir) {
   return process.env.DSH_HOME && process.env.DSH_HOME.trim()
     ? path.resolve(process.env.DSH_HOME.trim())
-    : path.join(homeDir, '.dsh')
+    : path.join(homeDir, DEFAULT_ISOLATED_DSH_DIR)
+}
+
+function resolveLegacyDshHome(homeDir) {
+  return path.join(homeDir, '.dsh')
 }
 
 /**
@@ -148,7 +154,7 @@ const args = process.argv.slice(3)
 const homeDir = process.env.USERPROFILE || process.env.HOME || ''
 const dshHome = (process.env.DSH_HOME && process.env.DSH_HOME.trim())
   ? path.resolve(process.env.DSH_HOME.trim())
-  : path.join(homeDir, '.dsh')
+  : path.join(homeDir, '${DEFAULT_ISOLATED_DSH_DIR}')
 const pointerPath = path.join(dshHome, 'personal-knowledge', 'storage-pointer.json')
 let dataRoot = path.join(dshHome, 'personal-knowledge')
 try {
@@ -287,10 +293,12 @@ function applyIntranetServerEnv(env, { runtimeDir, userDataDir, config, platform
 }
 
 module.exports = {
+  DEFAULT_ISOLATED_DSH_DIR,
   loadIntranetConfig,
   writeIntranetNpmrc,
   pnpmRegistryFlag,
   resolveDshHome,
+  resolveLegacyDshHome,
   resolveAgentPythonPaths,
   writeAgentPythonShims,
   ensureWindowsEnterpriseCaBundle,

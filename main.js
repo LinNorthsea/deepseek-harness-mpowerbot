@@ -14,8 +14,9 @@ const fs = require('fs')
 const { ENTRY_REL, compareVersions, runtimeVersion, prependEnvPath,
   applyProxyEnv, PROXY_ENV_KEYS, normalizeGeneralSettings, hideToTrayEffective } = require('./runtime.js')
 const {
-  loadIntranetConfig, pnpmRegistryFlag, resolveDshHome, writeAgentPythonShims, applyIntranetServerEnv,
+  loadIntranetConfig, pnpmRegistryFlag, resolveDshHome, resolveLegacyDshHome, writeAgentPythonShims, applyIntranetServerEnv,
 } = require('./intranet-runtime.js')
+const { inspectLegacyDshSessions, importLegacyDshSessions } = require('./session-import.js')
 // Allow isolated side-by-side dev/test runs on the same machine as daily DSH
 if (process.env.DSH_DESKTOP_USER_DATA && process.env.DSH_DESKTOP_USER_DATA.trim()) {
   app.setPath('userData', path.resolve(process.env.DSH_DESKTOP_USER_DATA.trim()))
@@ -573,8 +574,9 @@ function writeCliLaunchers() {
   try { writeAgentPythonShims(binDir, app.getPath('home'), process.platform, exe) } catch { /* best effort */ }
   if (process.platform === 'win32') {
     const winProxy = proxyShimLines(true).join('\r\n') + '\r\n'
+    const isolatedHome = dshHomeDir()
     fs.writeFileSync(path.join(binDir, 'dsh.cmd'),
-      `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\nset "PATH=${binDir};%PATH%"\r\n${winProxy}"${exe}" --expose-internals "${entry}" %*\r\n`)
+      `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\nset "DSH_HOME=${isolatedHome}"\r\nset "PATH=${binDir};%PATH%"\r\n${winProxy}"${exe}" --expose-internals "${entry}" %*\r\n`)
     // `node` shim: dependency install scripts (`node xxx.js`) need a node
     // on PATH.
     fs.writeFileSync(path.join(binDir, 'node.cmd'),
@@ -596,8 +598,9 @@ function writeCliLaunchers() {
 
   } else {
     const shProxy = proxyShimLines(false).join('\n') + '\n'
+    const isolatedHome = dshHomeDir()
     fs.writeFileSync(path.join(binDir, 'dsh'),
-      `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexport PATH="${binDir}:$PATH"\n${shProxy}exec "${exe}" --expose-internals "${entry}" "$@"\n`, { mode: 0o755 })
+      `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\nexport DSH_HOME="${isolatedHome}"\nexport PATH="${binDir}:$PATH"\n${shProxy}exec "${exe}" --expose-internals "${entry}" "$@"\n`, { mode: 0o755 })
     fs.writeFileSync(path.join(binDir, 'node'),
       `#!/bin/sh\nexport ELECTRON_RUN_AS_NODE=1\n${shProxy}exec "${exe}" "$@"\n`, { mode: 0o755 })
     if (fs.existsSync(pnpmCjs)) {
@@ -651,6 +654,7 @@ function openCliTerminal() {
       '@echo off',
       'chcp 65001 >nul',
       'title DeepSeek Harness CLI',
+      `set "DSH_HOME=${dshHomeDir()}"`,
       `set "PATH=${binDir};%PATH%"`,
       ...proxyShimLines(true),
       t('echo dsh 命令行已就绪：可直接使用 dsh / pnpm 命令'),
@@ -1112,7 +1116,7 @@ async function startServer() {
     syncPresetPlugins()
     healUnresolvableEntries()
 
-    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSHDESKTOP_DISABLED_SKILLS: path.join(app.getPath('userData'), 'disabled-skills') }
+    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dshHomeDir(), DSHDESKTOP_DISABLED_SKILLS: path.join(app.getPath('userData'), 'disabled-skills') }
     env.DSHDESKTOP_LOG_FILE = logFile()
     env.PYTHONUTF8 = '1'
     env.PYTHONIOENCODING = 'utf-8'
@@ -1350,6 +1354,7 @@ function syncTray() {
   if (tray) tray.setContextMenu(Menu.buildFromTemplate([
     { label: t('打开 DeepSeek Harness'), click: showMainWindow },
     { label: t('配置中心…'), click: openPluginManager },
+    { label: '从原 DSH 导入历史会话…', click: () => { void promptImportLegacyDshSessions() } },
     { type: 'separator' }, { label: t('退出'), click: () => app.quit() },
   ]))
 }
@@ -1419,6 +1424,7 @@ function buildMenu() {
       label: t('插件'),
       submenu: [
         { label: t('配置中心…（插件 / 通用 / 代理）'), click: () => { openPluginManager() } },
+        { label: '从原 DSH 导入历史会话…', click: () => { void promptImportLegacyDshSessions() } },
         { label: t('打开命令行窗口'), click: () => { openCliTerminal() } },
       ],
     },
@@ -1454,7 +1460,7 @@ async function runDshCli(args) {
   return new Promise((resolve) => {
     const binDir = writeCliLaunchers()
     const child = spawn(process.execPath, ['--expose-internals', '--use-system-ca', ...nodePreloadArgs(), dshEntry(), ...args], {
-      env: prependEnvPath(withNodePreloadEnv(withProxyEnv({ ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA || '1' })), binDir, path.delimiter),
+      env: prependEnvPath(withNodePreloadEnv(withProxyEnv({ ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dshHomeDir(), NODE_USE_SYSTEM_CA: process.env.NODE_USE_SYSTEM_CA || '1' })), binDir, path.delimiter),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -2016,6 +2022,91 @@ async function loadWebUi(url) {
  * (proxy) that reach the server through its environment. The window shows
  * the splash while the new server boots, then reloads the web UI.
  */
+let importingLegacySessions = false
+async function promptImportLegacyDshSessions() {
+  if (importingLegacySessions || restartingServer) return
+  const targetHome = dshHomeDir()
+  let sourceHome = resolveLegacyDshHome(app.getPath('home'))
+  let preview = inspectLegacyDshSessions(sourceHome, targetHome)
+
+  if (!preview.available) {
+    const { response } = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      type: 'info',
+      title: '从原 DSH 导入历史会话',
+      message: `未在默认原 DSH 目录（${sourceHome}）检测到可导入的历史会话。`,
+      detail: '您可以手动选择其他旧版 DSH 数据目录（如自定义的 .dsh 目录），或取消返回。',
+      buttons: ['选择其他目录…', '取消'],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    if (response !== 0) return
+    const picked = await dialog.showOpenDialog(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      title: '选择原 DSH 数据目录（通常为 .dsh）',
+      properties: ['openDirectory'],
+    })
+    if (picked.canceled || !picked.filePaths?.length) return
+    sourceHome = picked.filePaths[0]
+    preview = inspectLegacyDshSessions(sourceHome, targetHome)
+    if (!preview.available) {
+      await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+        type: 'warning',
+        title: '从原 DSH 导入历史会话',
+        message: '所选目录中没有可导入的工作区或历史会话，或与当前隔离目录相同。',
+      })
+      return
+    }
+  }
+
+  const { response: confirm } = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+    type: 'question',
+    title: '确认导入原 DSH 历史会话',
+    message: `检测到 ${preview.totalWorkspaces} 个普通工作区、${preview.totalSessions} 条历史会话（其中新增 ${preview.newSessions} 条）。`,
+    detail: [
+      `来源目录（只读，绝不改动）：${preview.sourceDshHome}`,
+      `目标隔离目录：${preview.targetDshHome}`,
+      '',
+      '说明：',
+      '• 仅增量导入普通工作区、历史会话与附件，已存在的会话不会覆盖；',
+      '• 不导入旧插件清单与旧密钥，确保隔离环境干净稳定；',
+      '• 为避免并发读写，建议先退出正在运行的旧版 DSH；',
+      '• 导入完成后将自动重启本应用内核并刷新界面。',
+    ].join('\n'),
+    buttons: ['开始导入', '取消'],
+    defaultId: 0,
+    cancelId: 1,
+  })
+  if (confirm !== 0) return
+
+  importingLegacySessions = true
+  restartingServer = true
+  try {
+    showSplash()
+    killServer()
+    const result = importLegacyDshSessions(sourceHome, targetHome)
+    const url = await bootServerWithHeal()
+    await loadWebUi(url)
+    await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      type: 'info',
+      title: '历史会话导入完成',
+      message: `已导入 ${result.importedWorkspaces} 个新工作区、${result.importedSessions} 条新会话（跳过已存在 ${result.skippedSessions} 条，补齐附件 ${result.copiedAttachments} 个）。`,
+      detail: '原 DSH 目录未被修改，左侧工作区与会话列表已刷新。',
+    })
+  } catch (err) {
+    try {
+      const url = await bootServerWithHeal()
+      await loadWebUi(url)
+    } catch { /* best effort recovery */ }
+    await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      type: 'error',
+      title: '历史会话导入失败',
+      message: String((err && err.message) || err),
+    })
+  } finally {
+    restartingServer = false
+    importingLegacySessions = false
+  }
+}
+
 let restartingServer = false
 async function restartDshServer() {
   if (restartingServer) return { ok: false, error: t('正在重启中，请稍候') }

@@ -8,14 +8,20 @@ import { test } from 'node:test'
 
 const require = createRequire(import.meta.url)
 const {
+  DEFAULT_ISOLATED_DSH_DIR,
   loadIntranetConfig,
   writeIntranetNpmrc,
   pnpmRegistryFlag,
   resolveDshHome,
+  resolveLegacyDshHome,
   resolveAgentPythonPaths,
   writeAgentPythonShims,
   applyIntranetServerEnv,
 } = require('../intranet-runtime.js')
+const {
+  inspectLegacyDshSessions,
+  importLegacyDshSessions,
+} = require('../session-import.js')
 
 /**
  * R08: Isolate tests from host DSH session environment variables (e.g. DSH_HOME, DSH_INTRANET_ENV_PATH).
@@ -82,7 +88,7 @@ test('intranet-runtime resolves isolated agent-python sandbox via storage-pointe
     try {
       const fakeHome = join(root, 'home')
       const customData = join(root, 'D_mPowerBot')
-      const pointerDir = join(fakeHome, '.dsh', 'personal-knowledge')
+      const pointerDir = join(fakeHome, DEFAULT_ISOLATED_DSH_DIR, 'personal-knowledge')
       const agentScripts = join(customData, 'env', 'agent-python', 'venv', 'Scripts')
       mkdirSync(pointerDir, { recursive: true })
       mkdirSync(agentScripts, { recursive: true })
@@ -113,6 +119,7 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     execFileSync(process.execPath, ['--check', 'main.js'], { stdio: 'pipe' })
     execFileSync(process.execPath, ['--check', 'stage-dsh.mjs'], { stdio: 'pipe' })
     execFileSync(process.execPath, ['--check', 'intranet-runtime.js'], { stdio: 'pipe' })
+    execFileSync(process.execPath, ['--check', 'session-import.js'], { stdio: 'pipe' })
     JSON.parse(readFileSync('plugins-intranet.json', 'utf8'))
     JSON.parse(readFileSync('intranet-config.json', 'utf8'))
     JSON.parse(readFileSync('intranet-config.example.json', 'utf8'))
@@ -120,11 +127,14 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
 
     const mainSrc = readFileSync('main.js', 'utf8')
     assert.match(mainSrc, /DSH_DESKTOP_USER_DATA/, 'main.js must support DSH_DESKTOP_USER_DATA override')
+    assert.match(mainSrc, /DSH_HOME:\s*dshHomeDir\(\)/, 'main.js must propagate isolated DSH_HOME to DSH server and CLI')
+    assert.match(mainSrc, /从原 DSH 导入历史会话/, 'main.js must expose menu action to import legacy DSH sessions')
     assert.doesNotMatch(mainSrc, /path\.join\(app\.getPath\('home'\),\s*'\.dsh'/, 'main.js must never hardcode ~/.dsh bypassing DSH_HOME')
 
-    // R08: Cross-platform path assertion (Windows resolves /tmp/... to <drive>:\tmp\...)
+    // R08 + Full Isolation: Default DSH_HOME is isolated ~/.dsh-mpowerbot while still honoring explicit DSH_HOME env override
     const testerHome = resolve(tmpdir(), 'dsh-tester-home')
-    assert.equal(resolveDshHome(testerHome), join(testerHome, '.dsh'))
+    assert.equal(resolveDshHome(testerHome), join(testerHome, '.dsh-mpowerbot'))
+    assert.equal(resolveLegacyDshHome(testerHome), join(testerHome, '.dsh'))
     const isolatedHome = resolve(tmpdir(), 'isolated-dsh-home')
     process.env.DSH_HOME = isolatedHome
     assert.equal(resolveDshHome(testerHome), isolatedHome)
@@ -154,4 +164,93 @@ test('syntax check, cross-platform DSH_HOME isolation, and R03 strict $INSTDIR i
     assert.match(nshSrc, /ExecutablePath\.StartsWith\(\$\$inst/, 'installer.nsh must scope cleanup strictly to $INSTDIR')
     assert.match(nshSrc, /customCheckScopedRunning/, 'installer.nsh must check running instances scoped to $INSTDIR')
   })
+})
+
+test('session-import safely imports legacy ~/.dsh workspaces/sessions/attachments into ~/.dsh-mpowerbot without touching profiles or secrets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-session-import-'))
+  try {
+    const legacy = join(root, '.dsh')
+    const isolated = join(root, '.dsh-mpowerbot')
+    mkdirSync(join(legacy, 'storages'), { recursive: true })
+    mkdirSync(join(legacy, 'profiles', 'web'), { recursive: true })
+    mkdirSync(join(legacy, 'sessions', '--C-Users-test-projA--', 'session-1111'), { recursive: true })
+    mkdirSync(join(legacy, 'sessions', '--C-Users-test-projA--', 'session-2222'), { recursive: true })
+    mkdirSync(join(legacy, 'sessions', '--C-Users-test-.dsh-personal-knowledge-pipeline-abc-collect--', 'session-9999'), { recursive: true })
+    mkdirSync(join(legacy, 'attachments', 'v1', 'ab'), { recursive: true })
+
+    writeFileSync(join(legacy, '.credentials.yaml'), 'secret: DO_NOT_COPY\n', 'utf8')
+    writeFileSync(join(legacy, 'profiles', 'web', 'package.json'), '{"name":"legacy-profile"}\n', 'utf8')
+    writeFileSync(join(legacy, 'sessions', '--C-Users-test-projA--', 'session-1111', 'events.jsonl'), '{"msg":"hello"}\n', 'utf8')
+    writeFileSync(join(legacy, 'sessions', '--C-Users-test-projA--', 'session-2222', 'events.jsonl'), '{"msg":"world"}\n', 'utf8')
+    writeFileSync(join(legacy, 'sessions', '--C-Users-test-.dsh-personal-knowledge-pipeline-abc-collect--', 'session-9999', 'events.jsonl'), '{"msg":"internal"}\n', 'utf8')
+    writeFileSync(join(legacy, 'attachments', 'v1', 'ab', 'img.png'), 'PNG_DATA', 'utf8')
+    writeFileSync(join(legacy, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: {
+        initialized: true,
+        defaultWorkspaceId: 'ws-projA',
+        workspaceIds: ['ws-projA', 'ws-internal-pipe'],
+        archivedSessionIds: ['session-2222'],
+        pinnedSessionIds: ['session-1111'],
+      },
+      tables: {
+        workspaces: {
+          'ws-projA': {
+            path: 'C:\\Users\\test\\projA',
+            title: 'projA',
+            sessionIds: ['session-1111', 'session-2222'],
+            createdAt: '2026-12-01T00:00:00Z',
+            updatedAt: '2026-12-07T00:00:00Z',
+          },
+          'ws-internal-pipe': {
+            path: 'C:\\Users\\test\\.dsh\\personal-knowledge\\pipeline\\abc\\collect',
+            title: '助手业务任务',
+            sessionIds: ['session-9999'],
+          },
+        },
+      },
+    }, null, 2), 'utf8')
+
+    // Pre-seed isolated target with session-1111 modified to verify append-only NEVER overwrites existing session!
+    mkdirSync(join(isolated, 'sessions', '--C-Users-test-projA--', 'session-1111'), { recursive: true })
+    writeFileSync(join(isolated, 'sessions', '--C-Users-test-projA--', 'session-1111', 'events.jsonl'), '{"msg":"existing-target"}\n', 'utf8')
+
+    const preview = inspectLegacyDshSessions(legacy, isolated)
+    assert.equal(preview.available, true)
+    assert.equal(preview.totalWorkspaces, 1)
+    assert.equal(preview.internalSkippedWorkspaces, 1)
+    assert.equal(preview.totalSessions, 2)
+    assert.equal(preview.newSessions, 1)
+    assert.equal(preview.skippedExistingSessions, 1)
+
+    const res1 = importLegacyDshSessions(legacy, isolated)
+    assert.equal(res1.ok, true)
+    assert.equal(res1.importedWorkspaces, 1)
+    assert.equal(res1.importedSessions, 1)
+    assert.equal(res1.skippedSessions, 1)
+    assert.equal(res1.copiedAttachments, 1)
+
+    // Verify existing session-1111 was NOT overwritten, new session-2222 & attachment WERE copied
+    assert.equal(readFileSync(join(isolated, 'sessions', '--C-Users-test-projA--', 'session-1111', 'events.jsonl'), 'utf8'), '{"msg":"existing-target"}\n')
+    assert.equal(readFileSync(join(isolated, 'sessions', '--C-Users-test-projA--', 'session-2222', 'events.jsonl'), 'utf8'), '{"msg":"world"}\n')
+    assert.equal(readFileSync(join(isolated, 'attachments', 'v1', 'ab', 'img.png'), 'utf8'), 'PNG_DATA')
+
+    // Verify internal pipeline workspace & credentials & profiles were NEVER copied!
+    assert.equal(existsSync(join(isolated, '.credentials.yaml')), false)
+    assert.equal(existsSync(join(isolated, 'profiles', 'web', 'package.json')), false)
+    assert.equal(existsSync(join(isolated, 'sessions', '--C-Users-test-.dsh-personal-knowledge-pipeline-abc-collect--')), false)
+
+    const mergedWs = JSON.parse(readFileSync(join(isolated, 'storages', 'workspace.json'), 'utf8'))
+    assert.deepEqual(Object.keys(mergedWs.tables.workspaces), ['ws-projA'])
+    assert.deepEqual(mergedWs.global.archivedSessionIds, ['session-2222'])
+    assert.deepEqual(mergedWs.global.pinnedSessionIds, ['session-1111'])
+
+    // Idempotent second run imports 0 new workspaces/sessions/attachments
+    const res2 = importLegacyDshSessions(legacy, isolated)
+    assert.equal(res2.importedWorkspaces, 0)
+    assert.equal(res2.importedSessions, 0)
+    assert.equal(res2.copiedAttachments, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
