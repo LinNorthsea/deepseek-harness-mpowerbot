@@ -15,6 +15,7 @@ const { ENTRY_REL, compareVersions, runtimeVersion, prependEnvPath,
   applyProxyEnv, PROXY_ENV_KEYS, normalizeGeneralSettings, hideToTrayEffective } = require('./runtime.js')
 const {
   loadIntranetConfig, pnpmRegistryFlag, resolveDshHome, resolveLegacyDshHome, writeAgentPythonShims, applyIntranetServerEnv,
+  configureSidebarSsoSession,
 } = require('./intranet-runtime.js')
 const { inspectLegacyDshSessions, importLegacyDshSessions } = require('./session-import.js')
 // Allow isolated side-by-side dev/test runs on the same machine as daily DSH
@@ -2171,7 +2172,16 @@ app.whenReady().then(async () => {
   catch { uiLanguage = normalizeLanguage(app.getLocale()) }
   desktopBrowser = createDesktopBrowser({ getWindow: () => mainWindow, getUrl: () => currentWebUrl,
     runtimeDir: bundledDshDir(), userData: app.getPath('userData'), updateMenu: buildMenu,
-    configureSession: (target) => { browserSessions.add(target); return applyChromiumProxy(readProxyConfig(), target) } })
+    persistPartitions: process.env.DSH_SIDEBAR_PERSIST !== '0',
+    configureSession: (target) => {
+      browserSessions.add(target)
+      configureSidebarSsoSession(target, {
+        userDataDir: app.getPath('userData'),
+        probeLog: process.env.DSH_SIDEBAR_SSO_PROBE !== '0',
+        getAppHostUrl: () => currentWebUrl,
+      })
+      return applyChromiumProxy(readProxyConfig(), target)
+    } })
   applyChromiumProxy(readProxyConfig())
   await startForwarder()
   generalSettings = readGeneralSettings()

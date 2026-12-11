@@ -6,6 +6,7 @@
 'use strict'
 
 const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -292,6 +293,195 @@ function applyIntranetServerEnv(env, { runtimeDir, userDataDir, config, platform
   return { env, config: cfg, caBundlePath }
 }
 
+const SIDEBAR_LOOPBACK_PERMISSIONS = new Set([
+  'local-network-access',
+  'loopback-network',
+  'local-network',
+  'private-network-access',
+])
+
+const SIDEBAR_LOOPBACK_URL_FILTERS = [
+  'http://localhost:*/*',
+  'https://localhost:*/*',
+  'http://127.0.0.1:*/*',
+  'https://127.0.0.1:*/*',
+  'ws://localhost:*/*',
+  'wss://localhost:*/*',
+  'ws://127.0.0.1:*/*',
+  'wss://127.0.0.1:*/*',
+]
+
+const SIDEBAR_PROBE_MAX_BYTES = 512 * 1024
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+}
+
+function isLoopbackNetworkPermission(permission) {
+  return typeof permission === 'string' && SIDEBAR_LOOPBACK_PERMISSIONS.has(permission)
+}
+
+function computeSidebarPartition(workspace) {
+  const digest = createHash('sha256').update(String(workspace || '')).digest('hex').slice(0, 16)
+  return `persist:mpowerbot-sidebar-${digest}`
+}
+
+function cleanSidebarUserAgent(rawUa) {
+  if (typeof rawUa !== 'string' || !rawUa.trim()) return ''
+  let ua = rawUa
+    .replace(/(KHTML, like Gecko\))\s+.*?(?=\s+Chrome\/)/, '$1')
+    .replace(/\s+Electron\/[^\s]+/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  const chromeMatch = ua.match(/Chrome\/([^\s]+)/)
+  if (chromeMatch && !/\bEdg\//.test(ua)) {
+    ua = `${ua} Edg/${chromeMatch[1]}`
+  }
+  return ua
+}
+
+function safeOriginOnly(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return ''
+  try {
+    return new URL(rawUrl).origin
+  } catch {
+    return ''
+  }
+}
+
+function safeOriginAndPath(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { origin: '', pathname: '' }
+  try {
+    const u = new URL(rawUrl)
+    return { origin: u.origin, pathname: u.pathname }
+  } catch {
+    return { origin: '', pathname: '' }
+  }
+}
+
+function appendSidebarProbeLog(userDataDir, entry) {
+  if (!userDataDir) return
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true })
+    const logPath = path.join(userDataDir, 'sidebar-sso-probe.log')
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > SIDEBAR_PROBE_MAX_BYTES) {
+      fs.truncateSync(logPath, 0)
+    }
+    fs.appendFileSync(logPath, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`, 'utf8')
+  } catch { /* best-effort diagnostic log */ }
+}
+
+/**
+ * Step 0 verification hook for the official Ctrl+T sidebar browser session:
+ * - Allows Chromium Local Network Access / loopback permissions (keeps all other permissions denied).
+ * - Accepts local loopback HTTPS certificates (keeps Chromium default verification for all non-loopback hosts).
+ * - Strips Electron/app tokens from User-Agent to match standard Edge/Chrome.
+ * - Logs redacted loopback request outcomes to <userData>/sidebar-sso-probe.log (never touches onBeforeRequest).
+ */
+function configureSidebarSsoSession(target, { userDataDir = '', probeLog = true, getAppHostUrl = null } = {}) {
+  if (!target || typeof target !== 'object') return
+  const log = (entry) => {
+    if (probeLog) appendSidebarProbeLog(userDataDir, entry)
+  }
+  const isAppHost = (rawUrl) => {
+    if (typeof getAppHostUrl !== 'function') return false
+    try {
+      const appUrl = getAppHostUrl()
+      if (!appUrl) return false
+      const host = new URL(appUrl)
+      const u = new URL(rawUrl)
+      return u.port === host.port && isLoopbackHost(u.hostname)
+    } catch {
+      return false
+    }
+  }
+
+  let appliedUa = ''
+  if (typeof target.getUserAgent === 'function' && typeof target.setUserAgent === 'function') {
+    appliedUa = cleanSidebarUserAgent(target.getUserAgent())
+    if (appliedUa) target.setUserAgent(appliedUa)
+  }
+
+  if (typeof target.setPermissionRequestHandler === 'function') {
+    target.setPermissionRequestHandler((_contents, permission, callback, details) => {
+      const allow = isLoopbackNetworkPermission(permission)
+      log({
+        event: 'permission-request',
+        permission: String(permission || ''),
+        allow,
+        origin: safeOriginOnly(details && (details.requestingUrl || details.securityOrigin)),
+      })
+      callback(allow)
+    })
+  }
+
+  if (typeof target.setPermissionCheckHandler === 'function') {
+    target.setPermissionCheckHandler((_contents, permission, requestingOrigin) => {
+      const allow = isLoopbackNetworkPermission(permission)
+      log({
+        event: 'permission-check',
+        permission: String(permission || ''),
+        allow,
+        origin: safeOriginOnly(requestingOrigin),
+      })
+      return allow
+    })
+  }
+
+  if (typeof target.setCertificateVerifyProc === 'function') {
+    target.setCertificateVerifyProc((request, callback) => {
+      const hostname = request && request.hostname ? String(request.hostname) : ''
+      if (isLoopbackHost(hostname)) {
+        log({
+          event: 'cert-verify',
+          hostname,
+          verificationResult: request && request.verificationResult ? String(request.verificationResult) : '',
+          errorCode: request && typeof request.errorCode === 'number' ? request.errorCode : null,
+          action: 'allow-loopback',
+        })
+        callback(0)
+        return
+      }
+      callback(-3)
+    })
+  }
+
+  if (target.webRequest && typeof target.webRequest.onCompleted === 'function' && typeof target.webRequest.onErrorOccurred === 'function') {
+    const filter = { urls: SIDEBAR_LOOPBACK_URL_FILTERS }
+    target.webRequest.onCompleted(filter, (details) => {
+      if (!details || isAppHost(details.url)) return
+      const { origin, pathname } = safeOriginAndPath(details.url)
+      log({
+        event: 'loopback-completed',
+        method: details.method || '',
+        origin,
+        pathname,
+        statusCode: details.statusCode,
+        resourceType: details.resourceType || '',
+      })
+    })
+    target.webRequest.onErrorOccurred(filter, (details) => {
+      if (!details || isAppHost(details.url)) return
+      const { origin, pathname } = safeOriginAndPath(details.url)
+      log({
+        event: 'loopback-error',
+        method: details.method || '',
+        origin,
+        pathname,
+        error: details.error || '',
+        resourceType: details.resourceType || '',
+      })
+    })
+  }
+
+  log({
+    event: 'session-configured',
+    userAgent: appliedUa,
+    storagePathSet: typeof target.getStoragePath === 'function' ? Boolean(target.getStoragePath()) : null,
+  })
+}
+
 module.exports = {
   DEFAULT_ISOLATED_DSH_DIR,
   loadIntranetConfig,
@@ -303,4 +493,9 @@ module.exports = {
   writeAgentPythonShims,
   ensureWindowsEnterpriseCaBundle,
   applyIntranetServerEnv,
+  isLoopbackHost,
+  isLoopbackNetworkPermission,
+  computeSidebarPartition,
+  cleanSidebarUserAgent,
+  configureSidebarSsoSession,
 }

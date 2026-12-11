@@ -17,6 +17,9 @@ const {
   resolveAgentPythonPaths,
   writeAgentPythonShims,
   applyIntranetServerEnv,
+  computeSidebarPartition,
+  cleanSidebarUserAgent,
+  configureSidebarSsoSession,
 } = require('../intranet-runtime.js')
 const {
   inspectLegacyDshSessions,
@@ -252,6 +255,94 @@ test('session-import safely imports legacy ~/.dsh workspaces/sessions/attachment
     assert.equal(res2.importedWorkspaces, 0)
     assert.equal(res2.importedSessions, 0)
     assert.equal(res2.copiedAttachments, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Step 0 sidebar SSO hook allows loopback LNA + localhost certs, cleans UA, preserves security, and logs redacted probe events', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-sidebar-sso-'))
+  try {
+    // Partition determinism & persist: prefix
+    const p1 = computeSidebarPartition('workspace:a')
+    const p2 = computeSidebarPartition('workspace:a')
+    const p3 = computeSidebarPartition('workspace:b')
+    assert.equal(p1, p2)
+    assert.notEqual(p1, p3)
+    assert.ok(p1.startsWith('persist:mpowerbot-sidebar-'))
+
+    // User-Agent cleanup strips app product name + Electron token and appends Edg/<chromeVer>
+    const ua = cleanSidebarUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DeepSeek Harness mPowerBot/0.2.14-mpowerbot.12 Chrome/146.0.0.0 Electron/44.0.0 Safari/537.36',
+    )
+    assert.equal(
+      ua,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0',
+    )
+
+    // Mock Electron Session
+    let permReqHandler = null
+    let permCheckHandler = null
+    let certVerifyProc = null
+    let completedListener = null
+    let errorListener = null
+    let onBeforeRequestTouched = false
+    let currentUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) deepseek-harness-mpowerbot/0.2.14 Chrome/146.0.0.0 Electron/44.0.0 Safari/537.36'
+    const fakeSession = {
+      getUserAgent: () => currentUa,
+      setUserAgent: (next) => { currentUa = next },
+      getStoragePath: () => join(root, 'Partitions', 'mpowerbot'),
+      setPermissionRequestHandler: (fn) => { permReqHandler = fn },
+      setPermissionCheckHandler: (fn) => { permCheckHandler = fn },
+      setCertificateVerifyProc: (fn) => { certVerifyProc = fn },
+      webRequest: {
+        onBeforeRequest: () => { onBeforeRequestTouched = true },
+        onCompleted: (_filter, fn) => { completedListener = fn },
+        onErrorOccurred: (_filter, fn) => { errorListener = fn },
+      },
+    }
+
+    configureSidebarSsoSession(fakeSession, {
+      userDataDir: root,
+      probeLog: true,
+      getAppHostUrl: () => 'http://127.0.0.1:45678/',
+    })
+
+    // Must NEVER overwrite browser-guests.js onBeforeRequest security handler
+    assert.equal(onBeforeRequestTouched, false)
+    assert.match(currentUa, /Chrome\/146\.0\.0\.0 Safari\/537\.36 Edg\/146\.0\.0\.0$/)
+    assert.doesNotMatch(currentUa, /Electron\//)
+
+    // Permissions: loopback LNA allowed, geolocation/media strictly denied
+    let allowLna = null
+    permReqHandler(null, 'local-network-access', (v) => { allowLna = v }, { requestingUrl: 'https://portal.corp.internal/login?secret=123' })
+    assert.equal(allowLna, true)
+    let allowGeo = null
+    permReqHandler(null, 'geolocation', (v) => { allowGeo = v }, { requestingUrl: 'https://portal.corp.internal/login' })
+    assert.equal(allowGeo, false)
+    assert.equal(permCheckHandler(null, 'loopback-network', 'https://portal.corp.internal'), true)
+    assert.equal(permCheckHandler(null, 'geolocation', 'https://portal.corp.internal'), false)
+
+    // Cert verify: localhost allowed (0), external host keeps Chromium default (-3)
+    let certLocal = null
+    certVerifyProc({ hostname: 'localhost', verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID', errorCode: -202 }, (code) => { certLocal = code })
+    assert.equal(certLocal, 0)
+    let certExt = null
+    certVerifyProc({ hostname: 'portal.corp.internal', verificationResult: 'net::OK', errorCode: 0 }, (code) => { certExt = code })
+    assert.equal(certExt, -3)
+
+    // Loopback webRequest probe: logs localhost:18080 without query string, skips DSH own port
+    completedListener({ url: 'https://localhost:18080/getSpesInfo?token=TOPSECRET', method: 'GET', statusCode: 200, resourceType: 'xhr' })
+    completedListener({ url: 'http://127.0.0.1:45678/api/sessions', method: 'GET', statusCode: 200, resourceType: 'xhr' })
+    errorListener({ url: 'https://localhost:18080/getSpesInfo?ticket=ABC', method: 'POST', error: 'net::ERR_CONNECTION_REFUSED', resourceType: 'xhr' })
+
+    const logText = readFileSync(join(root, 'sidebar-sso-probe.log'), 'utf8')
+    assert.match(logText, /"event":"session-configured"/)
+    assert.match(logText, /"permission":"local-network-access","allow":true/)
+    assert.match(logText, /"event":"cert-verify","hostname":"localhost".*"action":"allow-loopback"/)
+    assert.match(logText, /"origin":"https:\/\/localhost:18080","pathname":"\/getSpesInfo","statusCode":200/)
+    assert.match(logText, /"event":"loopback-error".*"error":"net::ERR_CONNECTION_REFUSED"/)
+    assert.doesNotMatch(logText, /TOPSECRET|secret=123|ticket=ABC|45678/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
