@@ -338,6 +338,114 @@ function watchPalette() {
   read()
 }
 
+/** B0 原型态控制条：仅当主进程启用 DSH_SIDEBAR_B0=1 且有活跃前台任务时挂载。 */
+function mountB0TakeoverBar() {
+  let host = null
+  let shadow = null
+  let current = null
+
+  const ensureHost = () => {
+    if (host && host.isConnected) return
+    host = document.createElement('div')
+    host.id = 'dsh-b0-takeover-bar'
+    shadow = host.attachShadow({ mode: 'open' })
+    const style = document.createElement('style')
+    style.textContent = `
+      :host {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 2147483000;
+        font: 12px/1.4 "Segoe UI", "Microsoft YaHei", sans-serif;
+        -webkit-app-region: no-drag;
+      }
+      .bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        border-radius: 10px;
+        background: rgba(20, 24, 34, 0.94);
+        color: #f3f5f8;
+        border: 1px solid rgba(99, 132, 255, 0.45);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+      .bar[data-state="user_taken_over"] { border-color: rgba(245, 166, 35, 0.7); }
+      .bar[data-state="paused"] { border-color: rgba(250, 204, 21, 0.65); }
+      .dot { width: 8px; height: 8px; border-radius: 999px; background: #4ade80; flex: none; }
+      .bar[data-state="paused"] .dot { background: #facc15; }
+      .bar[data-state="user_taken_over"] .dot { background: #fb923c; }
+      .label { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      button {
+        border: 1px solid rgba(255,255,255,0.18);
+        background: rgba(255,255,255,0.08);
+        color: #f3f5f8;
+        border-radius: 6px;
+        padding: 3px 9px;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:hover { background: rgba(255,255,255,0.18); }
+      button.primary { background: #d97706; border-color: #f59e0b; color: #fff; font-weight: 600; }
+      button.primary:hover { background: #b45309; }
+      button.danger { border-color: rgba(248, 113, 113, 0.55); color: #fecaca; }
+    `
+    const bar = document.createElement('div')
+    bar.className = 'bar'
+    shadow.append(style, bar)
+    document.body.append(host)
+  }
+
+  const sendAction = (action) => {
+    if (!current || !current.taskId) return
+    void ipcRenderer.invoke('b0-sidebar:action', { taskId: current.taskId, action }).catch(() => {})
+  }
+
+  const render = (state) => {
+    current = state
+    if (!state || state.controlState === 'revoked') {
+      if (host && host.isConnected) host.remove()
+      return
+    }
+    ensureHost()
+    const bar = shadow.querySelector('.bar')
+    bar.setAttribute('data-state', state.controlState || 'agent_running')
+    bar.replaceChildren()
+
+    const dot = document.createElement('span')
+    dot.className = 'dot'
+    const label = document.createElement('span')
+    label.className = 'label'
+    const stateText = state.controlState === 'user_taken_over'
+      ? '你已接管侧边栏'
+      : state.controlState === 'paused'
+        ? 'Agent 已暂停'
+        : `B0 Agent 操控中 (${state.access === 'readonly' ? '只读' : '交互'})`
+    label.textContent = `${stateText} · #${state.generation || 1}`
+    label.title = state.targetUrlRedacted || ''
+    bar.append(dot, label)
+
+    const mkBtn = (text, action, cls = '') => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.textContent = text
+      if (cls) btn.className = cls
+      btn.addEventListener('click', () => sendAction(action))
+      return btn
+    }
+
+    if (state.controlState === 'agent_running') {
+      bar.append(mkBtn('暂停', 'pause'), mkBtn('接管', 'takeover', 'primary'), mkBtn('停止', 'stop', 'danger'))
+    } else if (state.controlState === 'paused') {
+      bar.append(mkBtn('继续', 'resume'), mkBtn('接管', 'takeover', 'primary'), mkBtn('停止', 'stop', 'danger'))
+    } else if (state.controlState === 'user_taken_over') {
+      bar.append(mkBtn('交还 Agent', 'handback', 'primary'), mkBtn('停止', 'stop', 'danger'))
+    }
+  }
+
+  ipcRenderer.on('b0-sidebar:state', (_event, next) => render(next))
+}
+
 if (initialState) {
   let state = initialState
   ipcRenderer.on('desktop:chrome-state', (_event, next) => {
@@ -358,6 +466,7 @@ if (initialState) {
       if (state.platform === 'win32') mountMenu()
       if (state.platform === 'darwin') watchMacLayout()
       watchPalette()
+      mountB0TakeoverBar()
     }
   }, { once: true })
 }

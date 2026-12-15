@@ -27,8 +27,21 @@ const featured = require('./featured.js')
 const crypto = require('crypto')
 const { createWindowChrome } = require('./window-chrome.js')
 const { createDesktopBrowser } = require('./desktop-browser.js')
+const {
+  resolveB0Options,
+  computeSidebarPartition,
+  configureB0Session,
+  attachB0AppAuthTelemetry,
+} = require('./sidebar-b0-sso.js')
+const { createSidebarB0Control } = require('./sidebar-b0-control.js')
+const sidebarB0Options = resolveB0Options(process.env)
 let desktopBrowser = null
+let sidebarB0Control = null
 const browserSessions = new Set()
+if (sidebarB0Options.enabled && sidebarB0Options.authAllowlist) {
+  app.commandLine.appendSwitch('auth-server-allowlist', sidebarB0Options.authAllowlist)
+  app.commandLine.appendSwitch('auth-negotiate-delegate-allowlist', sidebarB0Options.authAllowlist)
+}
 const { translate, normalizeLanguage } = require('./desktop-i18n.js')
 let uiLanguage = 'zh'
 // Chromium localizes native accelerator names once, before app readiness.
@@ -2169,9 +2182,34 @@ app.whenReady().then(async () => {
   if (!hasInstanceLock) return
   try { uiLanguage = normalizeLanguage(JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'ui-language.json'), 'utf8'))) }
   catch { uiLanguage = normalizeLanguage(app.getLocale()) }
+  const configureSidebarSession = async (target, partitionLabel = '') => {
+    browserSessions.add(target)
+    if (sidebarB0Options.enabled) {
+      configureB0Session(target, {
+        userDataDir: app.getPath('userData'),
+        partitionLabel,
+        options: sidebarB0Options,
+      })
+    }
+    return applyChromiumProxy(readProxyConfig(), target)
+  }
+  if (sidebarB0Options.enabled) {
+    attachB0AppAuthTelemetry(app, app.getPath('userData'))
+    sidebarB0Control = await createSidebarB0Control({
+      userDataDir: app.getPath('userData'),
+      getMainWindow: () => mainWindow,
+      BrowserWindow,
+      session,
+      ipcMain,
+      configureSession: configureSidebarSession,
+      options: sidebarB0Options,
+    })
+  }
   desktopBrowser = createDesktopBrowser({ getWindow: () => mainWindow, getUrl: () => currentWebUrl,
     runtimeDir: bundledDshDir(), userData: app.getPath('userData'), updateMenu: buildMenu,
-    configureSession: (target) => { browserSessions.add(target); return applyChromiumProxy(readProxyConfig(), target) } })
+    configureSession: configureSidebarSession,
+    resolvePartition: sidebarB0Options.persist ? computeSidebarPartition : null,
+    onGuestAttached: sidebarB0Control ? (lease, guest, info) => sidebarB0Control.registerGuest(lease, guest, info) : null })
   applyChromiumProxy(readProxyConfig())
   await startForwarder()
   generalSettings = readGeneralSettings()
@@ -2214,6 +2252,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', stopServer)
 app.on('will-quit', () => {
+  void sidebarB0Control?.dispose()
   desktopBrowser?.dispose()
   // Shims are persistent files while the forwarder dies with the app: they
   // are rewritten scrub-only (direct) on the way out and the next launch
