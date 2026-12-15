@@ -13,6 +13,7 @@ const repoRoot = path.resolve(__dirname, '..')
 const require = createRequire(import.meta.url)
 
 const sso = require(path.join(repoRoot, 'sidebar-b0-sso.js'))
+const edgeSso = require(path.join(repoRoot, 'sidebar-b0-edge-sso.js'))
 const cdpBridge = require(path.join(repoRoot, 'sidebar-b0-cdp-bridge.js'))
 const b0Control = require(path.join(repoRoot, 'sidebar-b0-control.js'))
 
@@ -377,9 +378,136 @@ test('Control plane HTTP lifecycle, auth enforcement, and clean disposal', async
   }
 })
 
+test('Plan 1 cookie converter & host anonymizer preserve security invariants and zero secret leakage', () => {
+  const domainCookie = edgeSso.convertPlaywrightCookieToElectron({
+    name: 'SSO_TGC',
+    value: 'SECRET_TGC_VALUE',
+    domain: '.corp.internal',
+    path: '/',
+    secure: true,
+    httpOnly: true,
+    sameSite: 'None',
+    expires: -1,
+  })
+  assert.equal(domainCookie.url, 'https://corp.internal/')
+  assert.equal(domainCookie.domain, '.corp.internal')
+  assert.equal(domainCookie.sameSite, 'no_restriction')
+  assert.equal(domainCookie.secure, true)
+  assert.equal(domainCookie.httpOnly, true)
+  assert.equal('expirationDate' in domainCookie, false, 'session cookie must stay in-memory without expirationDate')
+
+  const hostOnly = edgeSso.convertPlaywrightCookieToElectron({
+    name: '__Host-session',
+    value: 'SECRET_HOST',
+    domain: 'portal.corp.internal',
+    path: '/sub',
+    secure: false,
+    httpOnly: true,
+    sameSite: 'Lax',
+    expires: 1900000000.9,
+  })
+  assert.equal('domain' in hostOnly, false, '__Host- cookie must omit domain')
+  assert.equal(hostOnly.path, '/')
+  assert.equal(hostOnly.secure, true)
+  assert.equal(hostOnly.sameSite, 'lax')
+  assert.equal(hostOnly.expirationDate, 1900000000)
+
+  const anon = edgeSso.createHostAnonymizer()
+  const u1 = anon.anonymizeUrl('https://portal.secret-corp.com/next/indexa.html?ticket=XYZ')
+  const u2 = anon.anonymizeUrl('https://login.secret-corp.com/sso/login?next=1')
+  const u3 = anon.anonymizeUrl('https://portal.secret-corp.com/home')
+  const uLocal = anon.anonymizeUrl('https://localhost:18080/getSpesInfo?k=1')
+  assert.equal(u1, 'https://<HOST_1>/next/indexa.html')
+  assert.equal(u2, 'https://<HOST_2>/sso/login')
+  assert.equal(u3, 'https://<HOST_1>/home')
+  assert.equal(uLocal, 'https://localhost:18080/getSpesInfo')
+  assert.ok(!u1.includes('secret-corp'))
+  assert.ok(!u1.includes('XYZ'))
+})
+
+test('Control plane in-memory cookie injection, summary, clear, and zero secret logging', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b0-inject-test-'))
+  const storeByPart = new Map()
+  const fakeSessionApi = {
+    fromPartition(partition) {
+      if (!storeByPart.has(partition)) storeByPart.set(partition, [])
+      const list = storeByPart.get(partition)
+      return {
+        cookies: {
+          async set(details) {
+            list.push({
+              ...details,
+              domain: details.domain || new URL(details.url).hostname,
+              session: !details.expirationDate,
+            })
+          },
+          async get() { return [...list] },
+          async remove(_url, name) {
+            const idx = list.findIndex(c => c.name === name)
+            if (idx >= 0) list.splice(idx, 1)
+          },
+        },
+      }
+    },
+  }
+
+  const ctrl = await b0Control.createSidebarB0Control({
+    userDataDir: tmpDir,
+    getMainWindow: () => null,
+    session: fakeSessionApi,
+    options: sso.resolveB0Options({ DSH_SIDEBAR_B0: '1' }),
+  })
+
+  try {
+    const injectRes = await fetch(`http://127.0.0.1:${ctrl.port}/b0/session/inject-cookies`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: 'C:\\work\\alpha',
+        clearExisting: true,
+        cookies: [
+          { name: 'SSO_SECRET_NAME', value: 'TOP_SECRET_COOKIE_VAL', domain: '.corp.internal', path: '/', secure: true, httpOnly: true, sameSite: 'None', expires: -1 },
+          { name: 'PREF_COOKIE', value: 'PREF_VAL', domain: 'portal.corp.internal', path: '/', secure: true, httpOnly: false, sameSite: 'Lax', expires: 1900000000 },
+        ],
+      }),
+    })
+    assert.equal(injectRes.status, 200)
+    const injectJson = await injectRes.json()
+    assert.equal(injectJson.injectedCount, 2)
+    assert.equal(injectJson.failedCount, 0)
+    assert.equal(injectJson.totalCookiesAfter, 2)
+    assert.equal(injectJson.sessionCookieCount, 1)
+    assert.ok(!JSON.stringify(injectJson).includes('SSO_SECRET_NAME'))
+    assert.ok(!JSON.stringify(injectJson).includes('TOP_SECRET_COOKIE_VAL'))
+
+    const logText = fs.readFileSync(sso.ssoLogPath(tmpDir), 'utf8')
+    assert.ok(logText.includes('session-cookies-injected'))
+    assert.ok(!logText.includes('SSO_SECRET_NAME'))
+    assert.ok(!logText.includes('TOP_SECRET_COOKIE_VAL'))
+
+    const sumRes = await fetch(`http://127.0.0.1:${ctrl.port}/b0/session/cookies-summary?workspace=${encodeURIComponent('C:\\work\\alpha')}`, {
+      headers: { Authorization: `Bearer ${ctrl.token}` },
+    })
+    const sumJson = await sumRes.json()
+    assert.equal(sumJson.totalCount, 2)
+    assert.equal(sumJson.httpOnlyCount, 1)
+
+    const clearRes = await fetch(`http://127.0.0.1:${ctrl.port}/b0/session/clear-cookies`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: 'C:\\work\\alpha' }),
+    })
+    const clearJson = await clearRes.json()
+    assert.equal(clearJson.removedCount, 2)
+  } finally {
+    await ctrl.dispose()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
 test('package.json build.files includes all B0 prototype modules', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
-  for (const f of ['sidebar-b0-sso.js', 'sidebar-b0-cdp-bridge.js', 'sidebar-b0-control.js']) {
+  for (const f of ['sidebar-b0-sso.js', 'sidebar-b0-edge-sso.js', 'sidebar-b0-cdp-bridge.js', 'sidebar-b0-control.js']) {
     assert.ok(pkg.build.files.includes(f), `package.json build.files missing ${f}`)
   }
 })

@@ -7,11 +7,13 @@ const path = require('node:path')
 const { createScopedCdpBridge } = require('./sidebar-b0-cdp-bridge.js')
 const {
   resolveB0Options,
+  computeSidebarPartition,
   redactUrl,
   ssoLogPath,
   appendB0SsoLog,
   readB0SsoLog,
 } = require('./sidebar-b0-sso.js')
+const { convertPlaywrightCookieToElectron } = require('./sidebar-b0-edge-sso.js')
 
 const CONTROL_FILENAME = 'sidebar-b0-control.json'
 const MAX_AUDIT_ENTRIES = 500
@@ -69,6 +71,7 @@ async function createSidebarB0Control({
   const guests = new Map() // lease -> { lease, guest, partition, attachedAt }
   const tasks = new Map() // taskId -> { bridge, mode, lease, bgWindow, createdAt }
   const auditLog = []
+  let lastForegroundPartition = ''
   let port = 0
   let disposed = false
 
@@ -120,6 +123,7 @@ async function createSidebarB0Control({
       attachedAt: new Date().toISOString(),
     }
     guests.set(lease, entry)
+    if (entry.partition) lastForegroundPartition = entry.partition
     appendB0SsoLog(userDataDir, {
       event: 'guest-attached',
       lease: String(lease).slice(0, 12),
@@ -327,6 +331,156 @@ async function createSidebarB0Control({
     return { status: 200, payload: { ok: true, task: st } }
   }
 
+  function resolveTargetPartition(body = {}) {
+    if (typeof body.partition === 'string' && body.partition.trim()) {
+      return body.partition.trim()
+    }
+    if (typeof body.workspace === 'string' && body.workspace.trim()) {
+      return computeSidebarPartition(body.workspace.trim())
+    }
+    const fgGuest = pickGuest(body.lease)
+    if (fgGuest && fgGuest.partition) return fgGuest.partition
+    if (lastForegroundPartition) return lastForegroundPartition
+    return ''
+  }
+
+  async function handleInjectCookies(body) {
+    if (!session || typeof session.fromPartition !== 'function') {
+      return { status: 500, payload: { ok: false, error: 'SESSION_API_UNAVAILABLE' } }
+    }
+    const partition = resolveTargetPartition(body)
+    if (!partition) {
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          error: 'NO_TARGET_PARTITION',
+          hint: '请先打开侧边栏浏览器，或显式传入 partition / workspace。',
+        },
+      }
+    }
+    const rawCookies = Array.isArray(body.cookies) ? body.cookies : []
+    const targetSession = session.fromPartition(partition)
+    if (body.clearExisting && targetSession.cookies && typeof targetSession.cookies.get === 'function') {
+      try {
+        const existing = await targetSession.cookies.get({})
+        for (const c of existing) {
+          const host = String(c.domain || '').replace(/^\.+/, '')
+          if (!host) continue
+          const u = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`
+          await targetSession.cookies.remove(u, c.name).catch(() => {})
+        }
+      } catch { /* best effort */ }
+    }
+
+    let injectedCount = 0
+    let failedCount = 0
+    const failedReasons = []
+    for (const raw of rawCookies) {
+      const details = convertPlaywrightCookieToElectron(raw)
+      if (!details) {
+        failedCount += 1
+        continue
+      }
+      try {
+        await targetSession.cookies.set(details)
+        injectedCount += 1
+      } catch (err) {
+        failedCount += 1
+        if (failedReasons.length < 5) {
+          failedReasons.push(String((err && err.message) || err).slice(0, 120))
+        }
+      }
+    }
+
+    let totalCookiesAfter = 0
+    let sessionCookieCount = 0
+    try {
+      const all = await targetSession.cookies.get({})
+      totalCookiesAfter = all.length
+      sessionCookieCount = all.filter(c => c.session || !c.expirationDate).length
+    } catch { /* ignore */ }
+
+    pushAudit({
+      event: 'session_cookies_injected',
+      partition,
+      injectedCount,
+      failedCount,
+      totalCookiesAfter,
+    })
+    appendB0SsoLog(userDataDir, {
+      event: 'session-cookies-injected',
+      partition,
+      injectedCount,
+      failedCount,
+      totalCookiesAfter,
+      sessionCookieCount,
+    })
+
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        partition,
+        injectedCount,
+        failedCount,
+        failedReasons,
+        totalCookiesAfter,
+        sessionCookieCount,
+      },
+    }
+  }
+
+  async function handleCookiesSummary(query) {
+    if (!session || typeof session.fromPartition !== 'function') {
+      return { status: 500, payload: { ok: false, error: 'SESSION_API_UNAVAILABLE' } }
+    }
+    const partition = resolveTargetPartition(query)
+    if (!partition) {
+      return { status: 409, payload: { ok: false, error: 'NO_TARGET_PARTITION' } }
+    }
+    const targetSession = session.fromPartition(partition)
+    const all = await targetSession.cookies.get({})
+    const sessionCookieCount = all.filter(c => c.session || !c.expirationDate).length
+    const httpOnlyCount = all.filter(c => c.httpOnly).length
+    const secureCount = all.filter(c => c.secure).length
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        partition,
+        totalCount: all.length,
+        sessionCookieCount,
+        persistentCookieCount: all.length - sessionCookieCount,
+        httpOnlyCount,
+        secureCount,
+      },
+    }
+  }
+
+  async function handleClearCookies(body) {
+    if (!session || typeof session.fromPartition !== 'function') {
+      return { status: 500, payload: { ok: false, error: 'SESSION_API_UNAVAILABLE' } }
+    }
+    const partition = resolveTargetPartition(body)
+    if (!partition) {
+      return { status: 409, payload: { ok: false, error: 'NO_TARGET_PARTITION' } }
+    }
+    const targetSession = session.fromPartition(partition)
+    const existing = await targetSession.cookies.get({})
+    let removedCount = 0
+    for (const c of existing) {
+      const host = String(c.domain || '').replace(/^\.+/, '')
+      if (!host) continue
+      const u = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`
+      try {
+        await targetSession.cookies.remove(u, c.name)
+        removedCount += 1
+      } catch { /* ignore */ }
+    }
+    return { status: 200, payload: { ok: true, partition, removedCount } }
+  }
+
   async function handleBackgroundProbe(body) {
     const targetUrl = String(body.url || '').trim()
     if (!/^https?:\/\//i.test(targetUrl)) {
@@ -334,13 +488,16 @@ async function createSidebarB0Control({
     }
     const waitMs = Math.max(1000, Math.min(45_000, Number(body.waitMs) || 10_000))
     const fgGuest = pickGuest(body.lease)
+    const resolvedShared = resolveTargetPartition(body)
     const partition = typeof body.partition === 'string' && body.partition.trim()
       ? body.partition.trim()
-      : (body.cleanPartition
-        ? `dsh-sidebar-b0-probe-${crypto.randomUUID().slice(0, 8)}`
-        : (body.useForegroundPartition && fgGuest && fgGuest.partition
-          ? fgGuest.partition
-          : 'persist:dsh-sidebar-b0-bg-probe'))
+      : (typeof body.workspace === 'string' && body.workspace.trim()
+        ? computeSidebarPartition(body.workspace.trim())
+        : (body.cleanPartition
+          ? `dsh-sidebar-b0-probe-${crypto.randomUUID().slice(0, 8)}`
+          : (body.useForegroundPartition && resolvedShared
+            ? resolvedShared
+            : 'persist:dsh-sidebar-b0-bg-probe')))
 
     const logBefore = readB0SsoLog(userDataDir, 2000).length
     const startedAt = Date.now()
@@ -445,8 +602,27 @@ async function createSidebarB0Control({
         })
         return
       }
+      if (req.method === 'GET' && u.pathname === '/b0/session/cookies-summary') {
+        const r = await handleCookiesSummary({
+          partition: u.searchParams.get('partition') || '',
+          workspace: u.searchParams.get('workspace') || '',
+          lease: u.searchParams.get('lease') || '',
+        })
+        writeJson(res, r.status, r.payload)
+        return
+      }
       if (req.method === 'POST') {
-        const body = await readJsonBody(req)
+        const body = await readJsonBody(req, 2 * 1024 * 1024)
+        if (u.pathname === '/b0/session/inject-cookies') {
+          const r = await handleInjectCookies(body)
+          writeJson(res, r.status, r.payload)
+          return
+        }
+        if (u.pathname === '/b0/session/clear-cookies') {
+          const r = await handleClearCookies(body)
+          writeJson(res, r.status, r.payload)
+          return
+        }
         if (u.pathname === '/b0/task/create') {
           const r = await handleTaskCreate(body)
           writeJson(res, r.status, r.payload)

@@ -49,6 +49,7 @@
       "desktop-browser-ipc.js",
       "desktop-browser-runtime.js",
       "sidebar-b0-sso.js",
+      "sidebar-b0-edge-sso.js",
       "sidebar-b0-cdp-bridge.js",
       "sidebar-b0-control.js",
       "vendor/deepseek-desktop/*.js",
