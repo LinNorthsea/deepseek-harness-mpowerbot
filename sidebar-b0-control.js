@@ -14,6 +14,10 @@ const {
   readB0SsoLog,
 } = require('./sidebar-b0-sso.js')
 const { convertPlaywrightCookieToElectron } = require('./sidebar-b0-edge-sso.js')
+const {
+  createEdgeSsoBroker,
+  clampZoomFactor,
+} = require('./sidebar-b1-sso-broker.js')
 
 const CONTROL_FILENAME = 'sidebar-b0-control.json'
 const MAX_AUDIT_ENTRIES = 500
@@ -60,20 +64,29 @@ function sleep(ms) {
 
 async function createSidebarB0Control({
   userDataDir,
+  runtimeDir = '',
   getMainWindow,
   BrowserWindow,
   session,
   ipcMain,
   configureSession = async () => {},
+  ssoBroker = null,
   options = resolveB0Options(),
 }) {
   const controlToken = crypto.randomBytes(32).toString('hex')
-  const guests = new Map() // lease -> { lease, guest, partition, attachedAt }
+  const guests = new Map() // lease -> { lease, guest, partition, attachedAt, lastBusinessUrl, currentZoom }
   const tasks = new Map() // taskId -> { bridge, mode, lease, bgWindow, createdAt }
   const auditLog = []
   let lastForegroundPartition = ''
   let port = 0
   let disposed = false
+
+  const broker = ssoBroker || createEdgeSsoBroker({
+    userDataDir,
+    runtimeDir,
+    session,
+    onStateChange: () => pushUiState(),
+  })
 
   const controlFile = path.join(userDataDir, CONTROL_FILENAME)
 
@@ -96,6 +109,7 @@ async function createSidebarB0Control({
       for (const rec of tasks.values()) {
         const st = rec.bridge.status()
         if (rec.mode === 'foreground' && st.controlState !== 'revoked') {
+          const guestRec = rec.lease ? guests.get(rec.lease) : null
           activeForeground = {
             taskId: st.taskId,
             mode: st.mode,
@@ -107,11 +121,42 @@ async function createSidebarB0Control({
             targetTitle: String(st.targetTitle || '').slice(0, 80),
             commandCount: st.commandCount,
             blockedCount: st.blockedCount,
+            zoomFactor: guestRec ? guestRec.currentZoom : broker.getConfig().defaultZoomFactor,
+            ssoState: broker.status().state,
+          }
+        }
+      }
+      if (!activeForeground) {
+        const bSt = broker.status()
+        if (bSt.state === 'warming' || bSt.state === 'needs_manual_login') {
+          activeForeground = {
+            taskId: null,
+            controlState: bSt.state === 'warming' ? 'sso_warming' : 'sso_needs_manual',
+            ssoState: bSt.state,
+            zoomFactor: bSt.defaultZoomFactor,
           }
         }
       }
       win.webContents.send('b0-sidebar:state', activeForeground)
     } catch { /* window might be closing */ }
+  }
+
+  function applyGuestZoom(entry, url) {
+    if (!entry || !entry.guest || (typeof entry.guest.isDestroyed === 'function' && entry.guest.isDestroyed())) return
+    const zoom = broker.resolveZoomForUrl(url)
+    entry.currentZoom = zoom
+    if (typeof entry.guest.setZoomFactor === 'function') {
+      try { entry.guest.setZoomFactor(zoom) } catch { /* ignore */ }
+    }
+  }
+
+  function hasUserTakenOverLease(lease) {
+    for (const rec of tasks.values()) {
+      if (rec.lease === lease && rec.bridge.status().controlState === 'user_taken_over') {
+        return true
+      }
+    }
+    return false
   }
 
   function registerGuest(lease, guest, info = {}) {
@@ -121,6 +166,9 @@ async function createSidebarB0Control({
       guest,
       partition: info.partition || '',
       attachedAt: new Date().toISOString(),
+      lastBusinessUrl: '',
+      currentZoom: broker.getConfig().defaultZoomFactor,
+      refreshingRedirect: false,
     }
     guests.set(lease, entry)
     if (entry.partition) lastForegroundPartition = entry.partition
@@ -130,12 +178,48 @@ async function createSidebarB0Control({
       partition: entry.partition,
     })
 
+    const maybeAutoRefreshOnLogin = (targetUrl) => {
+      if (!entry.lastBusinessUrl || entry.refreshingRedirect || hasUserTakenOverLease(lease)) return
+      if (!broker.isLikelyLoginRedirect(entry.lastBusinessUrl, targetUrl)) return
+      const resumeUrl = entry.lastBusinessUrl
+      entry.refreshingRedirect = true
+      void broker.ensureAuthenticated(resumeUrl, {
+        partition: entry.partition,
+        trigger: 'redirect',
+      }).then((res) => {
+        if (res && res.ok && !guest.isDestroyed?.() && !hasUserTakenOverLease(lease)) {
+          appendB0SsoLog(userDataDir, {
+            event: 'guest-redirect-sso-recovered',
+            lease: String(lease).slice(0, 12),
+            url: redactUrl(resumeUrl),
+          })
+          return guest.loadURL(resumeUrl).catch(() => {})
+        }
+      }).catch(() => {}).finally(() => {
+        entry.refreshingRedirect = false
+      })
+    }
+
+    const onDomReady = () => {
+      try {
+        const u = guest.getURL() || ''
+        if (/^https?:\/\//i.test(u)) applyGuestZoom(entry, u)
+      } catch { /* ignore */ }
+    }
     const onNav = (_ev, url) => {
       appendB0SsoLog(userDataDir, {
         event: 'guest-did-navigate',
         lease: String(lease).slice(0, 12),
         url: redactUrl(url),
       })
+      if (/^https?:\/\//i.test(String(url || ''))) {
+        applyGuestZoom(entry, url)
+        if (!broker.isLikelyLoginRedirect('', url)) {
+          entry.lastBusinessUrl = url
+        } else {
+          maybeAutoRefreshOnLogin(url)
+        }
+      }
     }
     const onRedirect = (_ev, url) => {
       appendB0SsoLog(userDataDir, {
@@ -143,6 +227,9 @@ async function createSidebarB0Control({
         lease: String(lease).slice(0, 12),
         url: redactUrl(url),
       })
+      if (/^https?:\/\//i.test(String(url || ''))) {
+        maybeAutoRefreshOnLogin(url)
+      }
     }
     const onFail = (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame) return
@@ -155,6 +242,7 @@ async function createSidebarB0Control({
       })
     }
     if (typeof guest.on === 'function') {
+      guest.on('dom-ready', onDomReady)
       guest.on('did-navigate', onNav)
       guest.on('did-redirect-navigation', onRedirect)
       guest.on('did-fail-load', onFail)
@@ -164,6 +252,7 @@ async function createSidebarB0Control({
       guests.delete(lease)
       try {
         if (typeof guest.removeListener === 'function') {
+          guest.removeListener('dom-ready', onDomReady)
           guest.removeListener('did-navigate', onNav)
           guest.removeListener('did-redirect-navigation', onRedirect)
           guest.removeListener('did-fail-load', onFail)
@@ -336,12 +425,15 @@ async function createSidebarB0Control({
       return body.partition.trim()
     }
     if (typeof body.workspace === 'string' && body.workspace.trim()) {
-      return computeSidebarPartition(body.workspace.trim())
+      return broker.rememberWorkspace(body.workspace.trim())
     }
     const fgGuest = pickGuest(body.lease)
     if (fgGuest && fgGuest.partition) return fgGuest.partition
     if (lastForegroundPartition) return lastForegroundPartition
-    return ''
+    // B05-1 FIX: Always fall back to the deterministic workspace partition so prewarm &
+    // cookie injection succeed even before Ctrl+T mounts a <webview>.
+    const known = broker.getKnownPartitions()
+    return known[0] || computeSidebarPartition('default')
   }
 
   async function handleInjectCookies(body) {
@@ -400,6 +492,10 @@ async function createSidebarB0Control({
       totalCookiesAfter = all.length
       sessionCookieCount = all.filter(c => c.session || !c.expirationDate).length
     } catch { /* ignore */ }
+
+    if (injectedCount > 0) {
+      broker.recordInjectedCookies(rawCookies, partition)
+    }
 
     pushAudit({
       event: 'session_cookies_injected',
@@ -584,12 +680,26 @@ async function createSidebarB0Control({
       if (req.method === 'GET' && u.pathname === '/b0/status') {
         writeJson(res, 200, {
           ok: true,
+          version: 'b1',
           pid: process.pid,
           options,
+          ssoBroker: broker.status(),
           ssoLogPath: ssoLogPath(userDataDir),
           guests: listLiveGuests(),
           tasks: Array.from(tasks.values()).map(r => r.bridge.status()),
           recentAudit: auditLog.slice(-50),
+        })
+        return
+      }
+      if (req.method === 'GET' && u.pathname === '/b0/config') {
+        const cfg = broker.getConfig()
+        writeJson(res, 200, {
+          ok: true,
+          config: {
+            ...cfg,
+            ssoSeedUrlsCount: cfg.ssoSeedUrls.length,
+            ssoSeedUrlsRedacted: cfg.ssoSeedUrls.map(redactUrl),
+          },
         })
         return
       }
@@ -613,6 +723,81 @@ async function createSidebarB0Control({
       }
       if (req.method === 'POST') {
         const body = await readJsonBody(req, 2 * 1024 * 1024)
+        if (u.pathname === '/b0/config') {
+          const next = broker.updateConfig(body)
+          writeJson(res, 200, {
+            ok: true,
+            config: {
+              ...next,
+              ssoSeedUrlsCount: next.ssoSeedUrls.length,
+              ssoSeedUrlsRedacted: next.ssoSeedUrls.map(redactUrl),
+            },
+          })
+          return
+        }
+        if (u.pathname === '/b0/sso/refresh') {
+          const extra = Array.from(guests.values()).map(g => g.partition).filter(Boolean)
+          let r
+          if (typeof body.url === 'string' && /^https?:\/\//i.test(body.url.trim())) {
+            r = await broker.ensureAuthenticated(body.url.trim(), {
+              partition: resolveTargetPartition(body),
+              extraPartitions: extra,
+              trigger: 'manual',
+              force: body.force !== false,
+              timeoutMs: Number(body.timeoutMs) || 45_000,
+            })
+          } else {
+            r = await broker.prewarmConfiguredSeeds({
+              trigger: 'manual',
+              force: body.force !== false,
+              extraPartitions: extra,
+            })
+          }
+          writeJson(res, r.ok || r.skipped ? 200 : 502, r)
+          return
+        }
+        if (u.pathname === '/b0/task/screenshot') {
+          const taskId = String(body.taskId || '')
+          const rec = tasks.get(taskId)
+          if (!rec) {
+            writeJson(res, 404, { ok: false, error: 'TASK_NOT_FOUND', taskId })
+            return
+          }
+          const pngBuf = await rec.bridge.captureNativePng()
+          writeJson(res, 200, {
+            ok: true,
+            taskId,
+            method: 'native_capturePage',
+            bytes: pngBuf.length,
+            ...(body.includeBase64 ? { dataBase64: pngBuf.toString('base64') } : {}),
+          })
+          return
+        }
+        if (u.pathname === '/b0/guest/zoom') {
+          const rec = pickGuest(body.lease)
+          const rawUrl = rec && rec.guest && !rec.guest.isDestroyed?.() ? (rec.guest.getURL() || '') : ''
+          const z = clampZoomFactor(body.zoomFactor, broker.getConfig().defaultZoomFactor)
+          if (body.rememberForDomain !== false) {
+            broker.rememberZoomForUrl(rawUrl, z)
+          }
+          if (rec && rec.guest && !rec.guest.isDestroyed?.()) {
+            rec.currentZoom = z
+            if (typeof rec.guest.setZoomFactor === 'function') {
+              rec.guest.setZoomFactor(z)
+            }
+          }
+          pushUiState()
+          writeJson(res, 200, { ok: true, zoomFactor: z })
+          return
+        }
+        if (u.pathname === '/b0/sidebar/expand') {
+          const win = typeof getMainWindow === 'function' ? getMainWindow() : null
+          if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+            win.webContents.send('b0-sidebar:expand', { reason: String(body.reason || 'interactive_task') })
+          }
+          writeJson(res, 200, { ok: true })
+          return
+        }
         if (u.pathname === '/b0/session/inject-cookies') {
           const r = await handleInjectCookies(body)
           writeJson(res, r.status, r.payload)
@@ -703,6 +888,25 @@ async function createSidebarB0Control({
       }
       const action = payload && payload.action
       const taskId = payload && payload.taskId
+      if (action === 'zoom_in' || action === 'zoom_out' || action === 'zoom_reset') {
+        const rec = pickGuest()
+        const cur = rec ? rec.currentZoom : broker.getConfig().defaultZoomFactor
+        const nextZoom = action === 'zoom_reset'
+          ? broker.getConfig().defaultZoomFactor
+          : clampZoomFactor(cur + (action === 'zoom_in' ? 0.1 : -0.1))
+        const rawUrl = rec && rec.guest && !rec.guest.isDestroyed?.() ? (rec.guest.getURL() || '') : ''
+        broker.rememberZoomForUrl(rawUrl, nextZoom)
+        if (rec && rec.guest && !rec.guest.isDestroyed?.()) {
+          rec.currentZoom = nextZoom
+          if (typeof rec.guest.setZoomFactor === 'function') rec.guest.setZoomFactor(nextZoom)
+        }
+        pushUiState()
+        return { ok: true, zoomFactor: nextZoom }
+      }
+      if (action === 'sso_refresh') {
+        const extra = Array.from(guests.values()).map(g => g.partition).filter(Boolean)
+        return broker.prewarmConfiguredSeeds({ trigger: 'manual', force: true, extraPartitions: extra })
+      }
       const r = await handleTaskAction(action, { taskId, reason: `ui_${action}` })
       return r.payload
     })
@@ -744,6 +948,7 @@ async function createSidebarB0Control({
     port,
     token: controlToken,
     controlFile,
+    ssoBroker: broker,
     registerGuest,
     listLiveGuests,
     pushUiState,

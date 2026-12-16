@@ -6,6 +6,7 @@ const http = require('node:http')
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const DEFAULT_TTL_MS = 30 * 60 * 1000
 const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024
+const CDP_SCREENSHOT_FALLBACK_MS = 6_000
 
 const MUTATING_PREFIXES = [
   'Input.',
@@ -574,6 +575,45 @@ async function createScopedCdpBridge({
     }
 
     commandCount += 1
+
+    // B05-3 FIX: Page.captureScreenshot on Electron <webview> can hang waiting for remote webfonts
+    // right after reload. Race CDP screenshot against a bounded timeout and fall back to Electron's
+    // instant native `webContents.capturePage()` so screenshots NEVER stall 30s!
+    if (method === 'Page.captureScreenshot') {
+      try {
+        const cdpShot = await Promise.race([
+          wc.debugger.sendCommand(method, params || {}),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('CDP_SCREENSHOT_TIMEOUT')), CDP_SCREENSHOT_FALLBACK_MS)),
+        ])
+        if (cdpShot && typeof cdpShot.data === 'string' && cdpShot.data.length > 0) {
+          reply(cdpShot)
+          return
+        }
+      } catch (shotErr) {
+        if (typeof wc.capturePage === 'function') {
+          try {
+            const nativeImg = await wc.capturePage()
+            const isJpeg = params && String(params.format || '').toLowerCase() === 'jpeg'
+            const quality = params && Number.isFinite(Number(params.quality)) ? Number(params.quality) : 85
+            const buf = isJpeg && typeof nativeImg.toJPEG === 'function'
+              ? nativeImg.toJPEG(quality)
+              : nativeImg.toPNG()
+            audit('screenshot_native_fallback', {
+              reason: String((shotErr && shotErr.message) || shotErr).slice(0, 100),
+              bytes: buf.length,
+            })
+            reply({ data: buf.toString('base64') })
+            return
+          } catch (nativeErr) {
+            fail(-32000, `Screenshot fallback failed: ${String((nativeErr && nativeErr.message) || nativeErr)}`)
+            return
+          }
+        }
+        fail(-32000, String((shotErr && shotErr.message) || shotErr))
+        return
+      }
+    }
+
     try {
       const result = await wc.debugger.sendCommand(method, params || {})
       reply(result || {})
@@ -818,6 +858,15 @@ async function createScopedCdpBridge({
   audit('task_created', { mode, access, port })
   emitState()
 
+  async function captureNativePng() {
+    const wc = getLiveTarget()
+    if (!wc || typeof wc.capturePage !== 'function') {
+      throw new Error('Native capturePage unavailable on target')
+    }
+    const img = await wc.capturePage()
+    return img.toPNG()
+  }
+
   return {
     taskId: id,
     status,
@@ -825,6 +874,7 @@ async function createScopedCdpBridge({
     resume,
     takeover,
     handback,
+    captureNativePng,
     stop,
   }
 }

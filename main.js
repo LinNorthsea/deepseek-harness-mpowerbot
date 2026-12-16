@@ -33,9 +33,12 @@ const {
   configureB0Session,
   attachB0AppAuthTelemetry,
 } = require('./sidebar-b0-sso.js')
+const { createEdgeSsoBroker } = require('./sidebar-b1-sso-broker.js')
 const { createSidebarB0Control } = require('./sidebar-b0-control.js')
-const sidebarB0Options = resolveB0Options(process.env)
+// B1 production default: enabled unless DSH_SIDEBAR_BROWSER_DISABLED=1 or DSH_SIDEBAR_B0=0
+const sidebarB0Options = resolveB0Options(process.env, { defaultEnabled: true })
 let desktopBrowser = null
+let sidebarSsoBroker = null
 let sidebarB0Control = null
 const browserSessions = new Set()
 if (sidebarB0Options.enabled && sidebarB0Options.authAllowlist) {
@@ -2190,25 +2193,39 @@ app.whenReady().then(async () => {
         partitionLabel,
         options: sidebarB0Options,
       })
+      if (sidebarSsoBroker) {
+        await sidebarSsoBroker.hydratePartition(target, partitionLabel).catch(() => {})
+      }
     }
     return applyChromiumProxy(readProxyConfig(), target)
   }
   if (sidebarB0Options.enabled) {
     attachB0AppAuthTelemetry(app, app.getPath('userData'))
+    sidebarSsoBroker = createEdgeSsoBroker({
+      userDataDir: app.getPath('userData'),
+      runtimeDir: bundledDshDir(),
+      session,
+      env: process.env,
+      onStateChange: () => sidebarB0Control?.pushUiState(),
+    })
     sidebarB0Control = await createSidebarB0Control({
       userDataDir: app.getPath('userData'),
+      runtimeDir: bundledDshDir(),
       getMainWindow: () => mainWindow,
       BrowserWindow,
       session,
       ipcMain,
       configureSession: configureSidebarSession,
+      ssoBroker: sidebarSsoBroker,
       options: sidebarB0Options,
     })
   }
   desktopBrowser = createDesktopBrowser({ getWindow: () => mainWindow, getUrl: () => currentWebUrl,
     runtimeDir: bundledDshDir(), userData: app.getPath('userData'), updateMenu: buildMenu,
     configureSession: configureSidebarSession,
-    resolvePartition: sidebarB0Options.persist ? computeSidebarPartition : null,
+    resolvePartition: sidebarB0Options.persist
+      ? (ws) => (sidebarSsoBroker ? sidebarSsoBroker.rememberWorkspace(ws) : computeSidebarPartition(ws))
+      : null,
     onGuestAttached: sidebarB0Control ? (lease, guest, info) => sidebarB0Control.registerGuest(lease, guest, info) : null })
   applyChromiumProxy(readProxyConfig())
   await startForwarder()
@@ -2219,6 +2236,14 @@ app.whenReady().then(async () => {
   try {
     const url = await bootServerWithHeal()
     await loadWebUi(url)
+    // B1 Layer 2: Non-blocking silent Edge Auto-SSO startup prewarm (fixes B05-2)
+    if (sidebarSsoBroker) {
+      setTimeout(() => {
+        if (!quitting) {
+          void sidebarSsoBroker.prewarmConfiguredSeeds({ trigger: 'startup' }).catch(() => {})
+        }
+      }, 2_000)
+    }
   } catch (err) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       await dialog.showMessageBox(mainWindow, {
@@ -2233,11 +2258,15 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => { showMainWindow() })
 
-  // Forward OS unlock-screen events to bundled DSH plugins (e.g. dsh-plugin-dingpan-models unlock fallback).
+  // Forward OS unlock-screen events to bundled DSH plugins (e.g. dsh-plugin-dingpan-models unlock fallback)
+  // and trigger B1 Layer 3 silent SSO refresh after sleep / overnight lock.
   if (powerMonitor && typeof powerMonitor.on === 'function') {
     powerMonitor.on('unlock-screen', () => {
       if (serverProc && serverProc.connected) {
         try { serverProc.send({ type: 'dsh-desktop:unlock-screen', at: new Date().toISOString() }) } catch { /* server gone */ }
+      }
+      if (sidebarSsoBroker && !quitting) {
+        void sidebarSsoBroker.prewarmConfiguredSeeds({ trigger: 'unlock' }).catch(() => {})
       }
     })
   }

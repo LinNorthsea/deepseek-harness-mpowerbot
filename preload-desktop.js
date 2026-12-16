@@ -338,7 +338,7 @@ function watchPalette() {
   read()
 }
 
-/** B0 原型态控制条：仅当主进程启用 DSH_SIDEBAR_B0=1 且有活跃前台任务时挂载。 */
+/** B1 侧边栏右下角控制浮条：仅当存在活跃前台任务或 SSO 状态提醒时挂载。 */
 function mountB0TakeoverBar() {
   let host = null
   let shadow = null
@@ -362,29 +362,31 @@ function mountB0TakeoverBar() {
       .bar {
         display: flex;
         align-items: center;
-        gap: 8px;
-        padding: 8px 12px;
+        gap: 7px;
+        padding: 7px 11px;
         border-radius: 10px;
         background: rgba(20, 24, 34, 0.94);
         color: #f3f5f8;
         border: 1px solid rgba(99, 132, 255, 0.45);
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
       }
-      .bar[data-state="user_taken_over"] { border-color: rgba(245, 166, 35, 0.7); }
-      .bar[data-state="paused"] { border-color: rgba(250, 204, 21, 0.65); }
+      .bar[data-state="user_taken_over"], .bar[data-state="sso_needs_manual"] { border-color: rgba(245, 166, 35, 0.7); }
+      .bar[data-state="paused"], .bar[data-state="sso_warming"] { border-color: rgba(250, 204, 21, 0.65); }
       .dot { width: 8px; height: 8px; border-radius: 999px; background: #4ade80; flex: none; }
-      .bar[data-state="paused"] .dot { background: #facc15; }
-      .bar[data-state="user_taken_over"] .dot { background: #fb923c; }
-      .label { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bar[data-state="paused"] .dot, .bar[data-state="sso_warming"] .dot { background: #facc15; }
+      .bar[data-state="user_taken_over"] .dot, .bar[data-state="sso_needs_manual"] .dot { background: #fb923c; }
+      .label { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .zoom-group { display: inline-flex; align-items: center; gap: 2px; border-left: 1px solid rgba(255,255,255,0.14); padding-left: 6px; }
       button {
         border: 1px solid rgba(255,255,255,0.18);
         background: rgba(255,255,255,0.08);
         color: #f3f5f8;
         border-radius: 6px;
-        padding: 3px 9px;
+        padding: 3px 8px;
         font: inherit;
         cursor: pointer;
       }
+      button.compact { padding: 2px 6px; font-size: 11px; }
       button:hover { background: rgba(255,255,255,0.18); }
       button.primary { background: #d97706; border-color: #f59e0b; color: #fff; font-weight: 600; }
       button.primary:hover { background: #b45309; }
@@ -397,8 +399,10 @@ function mountB0TakeoverBar() {
   }
 
   const sendAction = (action) => {
-    if (!current || !current.taskId) return
-    void ipcRenderer.invoke('b0-sidebar:action', { taskId: current.taskId, action }).catch(() => {})
+    void ipcRenderer.invoke('b0-sidebar:action', {
+      taskId: current ? current.taskId : null,
+      action,
+    }).catch(() => {})
   }
 
   const render = (state) => {
@@ -416,14 +420,6 @@ function mountB0TakeoverBar() {
     dot.className = 'dot'
     const label = document.createElement('span')
     label.className = 'label'
-    const stateText = state.controlState === 'user_taken_over'
-      ? '你已接管侧边栏'
-      : state.controlState === 'paused'
-        ? 'Agent 已暂停'
-        : `B0 Agent 操控中 (${state.access === 'readonly' ? '只读' : '交互'})`
-    label.textContent = `${stateText} · #${state.generation || 1}`
-    label.title = state.targetUrlRedacted || ''
-    bar.append(dot, label)
 
     const mkBtn = (text, action, cls = '') => {
       const btn = document.createElement('button')
@@ -434,6 +430,26 @@ function mountB0TakeoverBar() {
       return btn
     }
 
+    if (state.controlState === 'sso_warming') {
+      label.textContent = '侧边栏 SSO 静默续期中…'
+      bar.append(dot, label)
+      return
+    }
+    if (state.controlState === 'sso_needs_manual') {
+      label.textContent = '侧边栏需人工登录验证'
+      bar.append(dot, label, mkBtn('重试自动登录', 'sso_refresh', 'primary'))
+      return
+    }
+
+    const stateText = state.controlState === 'user_taken_over'
+      ? '你已接管侧边栏'
+      : state.controlState === 'paused'
+        ? 'Agent 已暂停'
+        : `侧边栏 Agent 操控中 (${state.access === 'readonly' ? '只读' : '交互'})`
+    label.textContent = `${stateText} · #${state.generation || 1}`
+    label.title = state.targetUrlRedacted || ''
+    bar.append(dot, label)
+
     if (state.controlState === 'agent_running') {
       bar.append(mkBtn('暂停', 'pause'), mkBtn('接管', 'takeover', 'primary'), mkBtn('停止', 'stop', 'danger'))
     } else if (state.controlState === 'paused') {
@@ -441,9 +457,29 @@ function mountB0TakeoverBar() {
     } else if (state.controlState === 'user_taken_over') {
       bar.append(mkBtn('交还 Agent', 'handback', 'primary'), mkBtn('停止', 'stop', 'danger'))
     }
+
+    // Per-domain adaptive zoom quick controls
+    const zoomPct = Math.round((Number(state.zoomFactor) || 0.8) * 100)
+    const zoomGroup = document.createElement('span')
+    zoomGroup.className = 'zoom-group'
+    zoomGroup.append(
+      mkBtn('-', 'zoom_out', 'compact'),
+      mkBtn(`${zoomPct}%`, 'zoom_reset', 'compact'),
+      mkBtn('+', 'zoom_in', 'compact'),
+    )
+    bar.append(zoomGroup)
   }
 
   ipcRenderer.on('b0-sidebar:state', (_event, next) => render(next))
+  ipcRenderer.on('b0-sidebar:expand', () => {
+    try {
+      // Best-effort expand if the right sidebar browser pane is currently collapsed
+      const existingFrame = document.querySelector('webview[data-sidebar-browser-frame]')
+      if (existingFrame && existingFrame.getBoundingClientRect().width > 80) return
+      const toggle = document.querySelector('[data-sidebar-browser-toggle], button[aria-label*="浏览器"], button[aria-label*="Browser"]')
+      if (toggle instanceof HTMLElement) toggle.click()
+    } catch { /* best effort */ }
+  })
 }
 
 if (initialState) {

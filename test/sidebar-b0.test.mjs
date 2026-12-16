@@ -14,6 +14,7 @@ const require = createRequire(import.meta.url)
 
 const sso = require(path.join(repoRoot, 'sidebar-b0-sso.js'))
 const edgeSso = require(path.join(repoRoot, 'sidebar-b0-edge-sso.js'))
+const ssoBrokerMod = require(path.join(repoRoot, 'sidebar-b1-sso-broker.js'))
 const cdpBridge = require(path.join(repoRoot, 'sidebar-b0-cdp-bridge.js'))
 const b0Control = require(path.join(repoRoot, 'sidebar-b0-control.js'))
 
@@ -71,6 +72,16 @@ function createMockWebContents({ url = 'https://portal.corp.local/workspace', ti
         })
       })
       return {}
+    }
+    if (method === 'Page.getLayoutMetrics') {
+      return {
+        layoutViewport: { pageX: 0, pageY: 0, clientWidth: 611, clientHeight: 765 },
+        visualViewport: { offsetX: 0, offsetY: 0, pageX: 0, pageY: 0, clientWidth: 611, clientHeight: 765, scale: 1, zoom: 1 },
+        contentSize: { x: 0, y: 0, width: 611, height: 765 },
+        cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 611, clientHeight: 765 },
+        cssVisualViewport: { offsetX: 0, offsetY: 0, pageX: 0, pageY: 0, clientWidth: 611, clientHeight: 765, scale: 1, zoom: 1 },
+        cssContentSize: { x: 0, y: 0, width: 611, height: 765 },
+      }
     }
     if (method === 'Page.addScriptToEvaluateOnNewDocument') {
       return { identifier: '1' }
@@ -505,9 +516,174 @@ test('Control plane in-memory cookie injection, summary, clear, and zero secret 
   }
 })
 
-test('package.json build.files includes all B0 prototype modules', () => {
+test('B1 EdgeSsoBroker: single-flight lock, cooldown, RAM hydration before Ctrl+T (B05-1), and per-domain zoom', async () => {
+  assert.equal(sso.isSidebarBrowserEnabled({}), true)
+  assert.equal(sso.isSidebarBrowserEnabled({ DSH_SIDEBAR_BROWSER_DISABLED: '1' }), false)
+  assert.equal(sso.isSidebarBrowserEnabled({ DSH_SIDEBAR_B0: '0' }), false)
+  assert.equal(sso.resolveB0Options({}, { defaultEnabled: true }).enabled, true)
+  assert.equal(sso.resolveB0Options({}, { defaultEnabled: true }).persist, true)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b1-broker-test-'))
+  const storeByPart = new Map()
+  const fakeSessionApi = {
+    fromPartition(partition) {
+      if (!storeByPart.has(partition)) storeByPart.set(partition, [])
+      const list = storeByPart.get(partition)
+      return {
+        cookies: {
+          async set(details) {
+            list.push({ ...details, domain: details.domain || new URL(details.url).hostname, session: !details.expirationDate })
+          },
+          async get() { return [...list] },
+          async remove() {},
+        },
+      }
+    },
+  }
+
+  let acquireCalls = 0
+  let shouldFail = false
+  const broker = ssoBrokerMod.createEdgeSsoBroker({
+    userDataDir: tmpDir,
+    session: fakeSessionApi,
+    cooldownMs: 60_000,
+    acquireFn: async () => {
+      acquireCalls += 1
+      await new Promise(r => setTimeout(r, 30))
+      if (shouldFail) return { ok: false, mode: 'headless', durationMs: 30, error: 'MFA_REQUIRED', cookies: [] }
+      return {
+        ok: true,
+        mode: 'headless',
+        durationMs: 30,
+        cookies: [
+          { name: 'SSO_MEM', value: 'MEM_SECRET_VAL', domain: '.corp.internal', path: '/', secure: true, httpOnly: true, sameSite: 'None', expires: -1 },
+        ],
+      }
+    },
+  })
+
+  try {
+    // 1. Single-flight lock: 3 concurrent calls only invoke acquireFn once
+    const [r1, r2, r3] = await Promise.all([
+      broker.ensureAuthenticated('https://portal.corp.internal/app', { trigger: 'startup' }),
+      broker.ensureAuthenticated('https://portal.corp.internal/app', { trigger: 'startup' }),
+      broker.ensureAuthenticated('https://portal.corp.internal/app', { trigger: 'startup' }),
+    ])
+    assert.equal(acquireCalls, 1, 'single-flight must deduplicate concurrent Edge runs')
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.equal(r3.ok, true)
+    assert.equal(broker.status().state, 'ready')
+
+    // 2. B05-1 FIX: brand-new workspace partition hydrated instantly from RAM cookies (and NEVER persisted to config JSON)
+    const brandNewPart = broker.rememberWorkspace('C:\\work\\brand-new-ws')
+    const hyd = await broker.hydratePartition(fakeSessionApi.fromPartition(brandNewPart), brandNewPart)
+    assert.equal(hyd.hydrated, true)
+    assert.equal(hyd.injectedCount, 1)
+    const cfgRaw = fs.readFileSync(path.join(tmpDir, ssoBrokerMod.CONFIG_FILENAME), 'utf8')
+    assert.ok(!cfgRaw.includes('MEM_SECRET_VAL'), 'RAM cookies must NEVER be persisted to config file')
+
+    // 3. Cooldown & consecutive failures -> needs_manual_login
+    shouldFail = true
+    const f1 = await broker.ensureAuthenticated('https://other.corp.internal/app', { trigger: 'redirect' })
+    assert.equal(f1.ok, false)
+    assert.equal(broker.status().state, 'cooldown')
+    const skipped = await broker.ensureAuthenticated('https://other.corp.internal/app', { trigger: 'redirect' })
+    assert.equal(skipped.skipped, true)
+    assert.equal(skipped.reason, 'COOLDOWN_ACTIVE')
+    // Forced manual retry bypasses cooldown; 2nd failure marks needs_manual_login
+    const f2 = await broker.ensureAuthenticated('https://other.corp.internal/app', { trigger: 'manual', force: true })
+    assert.equal(f2.ok, false)
+    assert.equal(broker.status().state, 'needs_manual_login')
+
+    // 4. Per-domain adaptive zoom & login redirect detection
+    assert.equal(broker.resolveZoomForUrl('https://portal.corp.internal/home'), 0.8)
+    broker.rememberZoomForUrl('https://portal.corp.internal/home', 0.72)
+    assert.equal(broker.resolveZoomForUrl('https://portal.corp.internal/other'), 0.72)
+    assert.equal(broker.resolveZoomForUrl('https://another.corp.internal/page'), 0.8)
+    assert.equal(broker.isLikelyLoginRedirect('https://portal.corp.internal/home', 'https://sso.corp.internal/login'), true)
+    assert.equal(broker.isLikelyLoginRedirect('https://sso.corp.internal/login', 'https://sso.corp.internal/login?retry=1'), false)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('B05-3 FIX: CDP Page.captureScreenshot and /b0/task/screenshot fall back to native webContents.capturePage() cleanly', async () => {
+  const wc = createMockWebContents({ url: 'https://portal.corp.local/app', title: 'Portal' })
+  const origSend = wc.debugger.sendCommand
+  let cdpScreenshotAttempted = false
+  wc.debugger.sendCommand = async (method, params) => {
+    if (method === 'Page.captureScreenshot') {
+      cdpScreenshotAttempted = true
+      throw new Error('Font loading hang simulated')
+    }
+    return origSend(method, params)
+  }
+  const fakePng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+  wc.capturePage = async () => ({ toPNG: () => fakePng })
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b1-shot-test-'))
+  const ctrl = await b0Control.createSidebarB0Control({
+    userDataDir: tmpDir,
+    getMainWindow: () => null,
+    options: sso.resolveB0Options({}, { defaultEnabled: true }),
+  })
+  try {
+    const release = ctrl.registerGuest('lease-shot', wc, { partition: 'persist:dsh-sidebar-b0-shot' })
+    const createRes = await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'foreground', access: 'interactive' }),
+    })
+    const { task } = await createRes.json()
+
+    // 1. Direct native capture endpoint (/b0/task/screenshot)
+    const shotApiRes = await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/screenshot`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: task.taskId, includeBase64: true }),
+    })
+    assert.equal(shotApiRes.status, 200)
+    const shotApiJson = await shotApiRes.json()
+    assert.equal(shotApiJson.method, 'native_capturePage')
+    assert.equal(shotApiJson.bytes, fakePng.length)
+    assert.equal(shotApiJson.dataBase64, fakePng.toString('base64'))
+
+    // 2. CDP bridge Page.captureScreenshot auto-fallback to wc.capturePage()
+    const ws = new WebSocket(task.cdpWsUrl)
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true })
+      ws.addEventListener('error', reject, { once: true })
+    })
+    const waitReply = (expectedId) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for CDP id=${expectedId}`)), 5000)
+      const onMsg = (ev) => {
+        const data = JSON.parse(String(ev.data))
+        if (data.id === expectedId) {
+          clearTimeout(timer)
+          ws.removeEventListener('message', onMsg)
+          resolve(data)
+        }
+      }
+      ws.addEventListener('message', onMsg)
+    })
+    ws.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach', params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: true } }))
+    await waitReply(1)
+    ws.send(JSON.stringify({ id: 2, sessionId: `b0-page-${task.taskId}`, method: 'Page.captureScreenshot', params: { format: 'png' } }))
+    const cdpReply = await waitReply(2)
+    assert.equal(cdpScreenshotAttempted, true)
+    assert.equal(cdpReply.result.data, fakePng.toString('base64'))
+    ws.close()
+    release()
+  } finally {
+    await ctrl.dispose()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('package.json build.files includes all B0/B1 prototype modules', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
-  for (const f of ['sidebar-b0-sso.js', 'sidebar-b0-edge-sso.js', 'sidebar-b0-cdp-bridge.js', 'sidebar-b0-control.js']) {
+  for (const f of ['sidebar-b0-sso.js', 'sidebar-b0-edge-sso.js', 'sidebar-b1-sso-broker.js', 'sidebar-b0-cdp-bridge.js', 'sidebar-b0-control.js']) {
     assert.ok(pkg.build.files.includes(f), `package.json build.files missing ${f}`)
   }
 })

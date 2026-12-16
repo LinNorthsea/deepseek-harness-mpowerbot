@@ -24,20 +24,42 @@ function isTruthyFlag(value) {
   return /^(1|true|yes|on)$/i.test(String(value || '').trim())
 }
 
-function isB0Enabled(env = process.env) {
-  return isTruthyFlag(env && env.DSH_SIDEBAR_B0)
+function isFalsyFlag(value) {
+  return /^(0|false|no|off)$/i.test(String(value || '').trim())
 }
 
-function resolveB0Options(env = process.env) {
-  const enabled = isB0Enabled(env)
+function isB0Enabled(env = process.env) {
+  if (!env || typeof env !== 'object') return false
+  if (isTruthyFlag(env.DSH_SIDEBAR_BROWSER_DISABLED)) return false
+  if (env.DSH_SIDEBAR_B0 !== undefined && String(env.DSH_SIDEBAR_B0).trim() !== '') {
+    return isTruthyFlag(env.DSH_SIDEBAR_B0)
+  }
+  return false
+}
+
+/**
+ * B1 production default: enabled unless explicitly disabled via
+ * `DSH_SIDEBAR_BROWSER_DISABLED=1` or `DSH_SIDEBAR_B0=0`.
+ */
+function isSidebarBrowserEnabled(env = process.env) {
+  if (!env || typeof env !== 'object') return true
+  if (isTruthyFlag(env.DSH_SIDEBAR_BROWSER_DISABLED)) return false
+  if (env.DSH_SIDEBAR_B0 !== undefined && isFalsyFlag(env.DSH_SIDEBAR_B0)) return false
+  return true
+}
+
+function resolveB0Options(env = process.env, { defaultEnabled = false } = {}) {
+  const enabled = defaultEnabled ? isSidebarBrowserEnabled(env) : isB0Enabled(env)
   const authAllowlist = String((env && env.DSH_SIDEBAR_B0_AUTH_ALLOWLIST) || '').trim()
+  const persistExplicit = env && env.DSH_SIDEBAR_B0_PERSIST !== undefined && String(env.DSH_SIDEBAR_B0_PERSIST).trim() !== ''
+  const persist = enabled && (persistExplicit ? isTruthyFlag(env.DSH_SIDEBAR_B0_PERSIST) : defaultEnabled)
   return {
     enabled,
-    persist: enabled && isTruthyFlag(env.DSH_SIDEBAR_B0_PERSIST),
-    edgeHints: enabled && isTruthyFlag(env.DSH_SIDEBAR_B0_EDGE_HINTS),
-    loopbackCert: enabled && isTruthyFlag(env.DSH_SIDEBAR_B0_LOOPBACK_CERT),
+    persist,
+    edgeHints: enabled && isTruthyFlag(env && env.DSH_SIDEBAR_B0_EDGE_HINTS),
+    loopbackCert: enabled && isTruthyFlag(env && env.DSH_SIDEBAR_B0_LOOPBACK_CERT),
     authAllowlist,
-    logAllRequests: enabled && isTruthyFlag(env.DSH_SIDEBAR_B0_LOG_ALL),
+    logAllRequests: enabled && isTruthyFlag(env && env.DSH_SIDEBAR_B0_LOG_ALL),
   }
 }
 
@@ -373,6 +395,7 @@ function attachB0AppAuthTelemetry(app, userDataDir) {
 
 module.exports = {
   isB0Enabled,
+  isSidebarBrowserEnabled,
   resolveB0Options,
   computeSidebarPartition,
   buildEdgeUserAgent,

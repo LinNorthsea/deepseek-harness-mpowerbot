@@ -186,7 +186,8 @@ async function runForegroundPlaywrightSuite({ ctrl, pw, args, anonymizer, report
       newPageBlocked,
     }
 
-    // T2: Playwright compatibility checks (now on the live business page after Plan 1 handoff!)
+    // T2: Playwright compatibility checks (B05-3 & B05-4 FIX: always persist partial metrics &
+    // fallback to native Electron webContents.capturePage() if Playwright screenshot stalls on fonts)
     const t2 = { pass: false }
     try {
       const title = await page.title()
@@ -204,7 +205,6 @@ async function runForegroundPlaywrightSuite({ ctrl, pw, args, anonymizer, report
       await page.mouse.wheel(0, 180)
       await sleep(250)
       const scrollAfter = await page.evaluate(() => window.scrollY).catch(() => evalRes.scrollBefore)
-      const shot = await page.screenshot({ type: 'png' })
       const frameCount = page.frames().length
       const ssoAfterEntries = (await apiRequest(ctrl, 'GET', '/b0/sso-log?limit=2000')).json?.entries || []
       const ssoDelta = anonymizeSsoEvents(ssoAfterEntries.slice(ssoBefore), anonymizer)
@@ -214,8 +214,8 @@ async function runForegroundPlaywrightSuite({ ctrl, pw, args, anonymizer, report
         hasPasswordInput: evalRes.hasPasswordInput,
       })
 
+      // Record all read/DOM/scroll/frame metrics BEFORE screenshot so B05-4 never loses data
       Object.assign(t2, {
-        pass: Boolean(shot && shot.length > 100 && evalRes && evalRes.innerWidth > 0),
         landedOnBusinessPage: !looksLikeLogin && evalRes.bodyTextLength > 0,
         looksLikeLogin,
         title: String(title || '').slice(0, 120),
@@ -229,10 +229,27 @@ async function runForegroundPlaywrightSuite({ ctrl, pw, args, anonymizer, report
         interactiveLocatorCount: interactiveCount,
         domIframeCount: evalRes.iframeCount,
         playwrightFrameCount: frameCount,
-        screenshotBytes: shot.length,
         ssoEventsDeltaCount: ssoDelta.length,
         ssoEventsTail: ssoDelta.slice(-20),
       })
+
+      let shotBytes = 0
+      let shotMethod = 'none'
+      try {
+        const shot = await page.screenshot({ type: 'png', timeout: 12000, animations: 'disabled' })
+        shotBytes = shot.length
+        shotMethod = 'playwright_cdp'
+      } catch (pwShotErr) {
+        t2.playwrightScreenshotError = String((pwShotErr && pwShotErr.message) || pwShotErr).slice(0, 200)
+        const nativeRes = await apiRequest(ctrl, 'POST', '/b0/task/screenshot', { taskId: task.taskId })
+        if (nativeRes.ok && nativeRes.json && nativeRes.json.bytes > 100) {
+          shotBytes = nativeRes.json.bytes
+          shotMethod = 'native_capturePage'
+        }
+      }
+      t2.screenshotBytes = shotBytes
+      t2.screenshotMethod = shotMethod
+      t2.pass = Boolean(shotBytes > 100 && evalRes && evalRes.innerWidth > 0)
     } catch (err) {
       t2.error = String((err && err.message) || err)
     }
@@ -361,7 +378,7 @@ async function run() {
 
   const report = {
     generatedAt: new Date().toISOString(),
-    scriptVersion: 'B0.5-Plan1',
+    scriptVersion: 'B1.0',
     nodeVersion: process.version,
     mode: args.mode,
     options: ctrl.options || {},
@@ -382,13 +399,51 @@ async function run() {
   }))
   report.tests.T0_status = {
     pass: true,
+    version: stRes.json.version || 'b0',
     options: stRes.json.options,
+    ssoBroker: stRes.json.ssoBroker || null,
     guestCount: safeGuests.length,
     guests: safeGuests,
   }
 
-  // Plan 1: Edge Auto-SSO -> In-Memory Cookie Handoff -> Sidebar & Background verification
-  if (args.mode === 'plan1' || args.mode === 'all') {
+  // B1 Built-in mode: tests Desktop Shell's OWN built-in EdgeSsoBroker (no external Edge script!)
+  if (args.mode === 'b1-builtin') {
+    if (!args.url) throw new Error('b1-builtin 模式需要传入 --url "<PortalUrl>"')
+    const bSt = stRes.json.ssoBroker || {}
+    let refreshResult = null
+    if (!bSt.hasInMemoryCookies || args.clearBeforeInject) {
+      console.error('[B1] 调用桌面壳内置 EdgeSsoBroker (/b0/sso/refresh)...')
+      const r = await apiRequest(ctrl, 'POST', '/b0/sso/refresh', { url: args.url, force: true })
+      refreshResult = r.json
+    }
+    report.tests.B1_builtin_sso_broker = {
+      pass: Boolean((refreshResult && refreshResult.ok) || bSt.hasInMemoryCookies),
+      alreadyPrewarmed: Boolean(bSt.hasInMemoryCookies && !refreshResult),
+      refreshResult,
+    }
+    if (safeGuests.length > 0) {
+      await runForegroundPlaywrightSuite({
+        ctrl,
+        pw,
+        args,
+        anonymizer,
+        report,
+        navigateUrl: args.url,
+      })
+    }
+    const bgRes = await apiRequest(ctrl, 'POST', '/b0/bg/probe', {
+      url: args.url,
+      partition: args.partition || undefined,
+      workspace: args.workspace || undefined,
+      useForegroundPartition: true,
+      waitMs: args.waitMs,
+    })
+    const bgProbe = bgRes.ok ? anonymizeProbe(bgRes.json.probe, anonymizer) : { error: bgRes.json }
+    report.tests.B1_background_after_builtin_sso = {
+      pass: Boolean(bgRes.ok && bgProbe && !bgProbe.looksLikeLogin && bgProbe.bodyTextLength > 0),
+      ...bgProbe,
+    }
+  } else if (args.mode === 'plan1' || args.mode === 'all') {
     if (!args.url) {
       throw new Error('plan1 / all 模式需要传入 --url "<PortalUrl>"')
     }
