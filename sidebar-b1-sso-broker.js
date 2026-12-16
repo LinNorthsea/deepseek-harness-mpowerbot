@@ -271,9 +271,11 @@ function createEdgeSsoBroker({
   let config = loadSidebarConfig(userDataDir, env)
   const anonymizer = createHostAnonymizer()
 
-  // Strictly in-memory cookie buffer (NEVER persisted to disk)
-  let ramCookies = []
-  let state = 'idle' // idle | warming | ready | cooldown | needs_manual_login
+  // Strictly in-memory, partition-scoped cookie buffers (NEVER persisted to disk, NEVER shared across workspaces)
+  const cookiesByPartition = new Map() // partition -> Cookie[]
+  const epochByPartition = new Map() // partition -> number
+  let globalEpoch = 0
+  let state = 'idle' // idle | warming | ready | cooldown | error | needs_manual_login
   let lastSuccessAt = null
   let lastAttemptAt = null
   let lastTrigger = ''
@@ -287,6 +289,16 @@ function createEdgeSsoBroker({
   const cooldownUntilByKey = new Map()
   const failureCountByKey = new Map()
   const hydratedPartitions = new Set()
+
+  function getPartitionEpoch(partition) {
+    return globalEpoch + (epochByPartition.get(partition) || 0)
+  }
+
+  function totalInMemoryCookieCount() {
+    let n = 0
+    for (const arr of cookiesByPartition.values()) n += arr.length
+    return n
+  }
 
   function getConfig() {
     return config
@@ -346,10 +358,12 @@ function createEdgeSsoBroker({
   }
 
   function status() {
+    const totalCookies = totalInMemoryCookieCount()
     return {
       state,
-      hasInMemoryCookies: ramCookies.length > 0,
-      inMemoryCookieCount: ramCookies.length,
+      hasInMemoryCookies: totalCookies > 0,
+      inMemoryCookieCount: totalCookies,
+      cachedPartitionCount: cookiesByPartition.size,
       lastSuccessAt,
       lastAttemptAt,
       lastTrigger,
@@ -371,29 +385,31 @@ function createEdgeSsoBroker({
   }
 
   /**
-   * Immediately hydrate a newly created Electron partition from RAM cookies (<5ms).
-   * Eliminates B05-1: even if prewarm ran before Ctrl+T / workspace acquire, the very first
-   * `<webview>` receives all SSO cookies before its first network request.
+   * Immediately hydrate a newly created Electron partition strictly from THAT partition's own RAM cache (<5ms).
+   * P0 #05: Never reads or shares cookies cached for another workspace/partition.
    */
   async function hydratePartition(targetSession, partitionLabel = '') {
-    if (!targetSession || ramCookies.length === 0) {
-      return { hydrated: false, injectedCount: 0 }
+    const key = String(partitionLabel || '').trim()
+    const cached = key ? (cookiesByPartition.get(key) || []) : []
+    if (!targetSession || cached.length === 0) {
+      return { hydrated: false, injectedCount: 0, failedCount: 0 }
     }
-    const res = await injectCookiesIntoSession(targetSession, ramCookies, { clearExisting: false })
-    if (partitionLabel) hydratedPartitions.add(partitionLabel)
+    const res = await injectCookiesIntoSession(targetSession, cached, { clearExisting: false })
+    if (res.injectedCount > 0 && key) hydratedPartitions.add(key)
     appendB0SsoLog(userDataDir, {
       event: 'broker-hydrate-partition',
-      partition: partitionLabel,
+      partition: key,
       injectedCount: res.injectedCount,
       failedCount: res.failedCount,
     })
     return { hydrated: res.injectedCount > 0, ...res }
   }
 
-  function mergeRamCookies(newCookies) {
-    if (!Array.isArray(newCookies) || !newCookies.length) return
+  function mergePartitionCookies(partitionKey, newCookies) {
+    if (!partitionKey || !Array.isArray(newCookies) || !newCookies.length) return []
+    const existing = cookiesByPartition.get(partitionKey) || []
     const map = new Map()
-    for (const c of ramCookies) {
+    for (const c of existing) {
       map.set(`${c.domain}|${c.path || '/'}|${c.name}`, c)
     }
     for (const c of newCookies) {
@@ -401,7 +417,9 @@ function createEdgeSsoBroker({
         map.set(`${c.domain}|${c.path || '/'}|${c.name}`, c)
       }
     }
-    ramCookies = Array.from(map.values())
+    const merged = Array.from(map.values())
+    cookiesByPartition.set(partitionKey, merged)
+    return merged
   }
 
   async function runEdgeAcquisition(targetUrl, { timeoutMs = 45_000 } = {}) {
@@ -442,15 +460,23 @@ function createEdgeSsoBroker({
     }
     let originKey = 'default'
     try { originKey = new URL(url).origin.toLowerCase() } catch { /* ignore */ }
+    const explicitPartition = typeof partition === 'string' && partition.trim() ? partition.trim() : ''
+    // P0 #05: Bind single-flight & cooldown keys to (origin, targetPartition) and NEVER fan out across unrelated workspaces!
+    const targetPartitions = explicitPartition
+      ? [explicitPartition]
+      : (Array.isArray(extraPartitions) && extraPartitions.filter(p => typeof p === 'string' && p.trim()).length > 0
+          ? Array.from(new Set(extraPartitions.map(p => String(p).trim()).filter(Boolean)))
+          : [computeSidebarPartition(config.knownWorkspaces[config.knownWorkspaces.length - 1] || 'default')])
+    const flightKey = `${originKey}::${targetPartitions.join(',')}`
 
-    // Single-flight lock: deduplicate concurrent refresh attempts for the same origin
-    if (inflightByKey.has(originKey)) {
-      return inflightByKey.get(originKey)
+    // Single-flight lock: deduplicate concurrent refresh attempts for the same (origin, targetPartitions)
+    if (inflightByKey.has(flightKey)) {
+      return inflightByKey.get(flightKey)
     }
 
-    // 5-minute per-origin cooldown on non-forced automatic triggers
+    // 5-minute per-(origin,partition) cooldown on non-forced automatic triggers
     const now = Date.now()
-    const cooldownUntil = cooldownUntilByKey.get(originKey) || 0
+    const cooldownUntil = cooldownUntilByKey.get(flightKey) || 0
     if (!force && now < cooldownUntil) {
       return {
         ok: false,
@@ -460,6 +486,8 @@ function createEdgeSsoBroker({
         broker: status(),
       }
     }
+
+    const startEpochs = new Map(targetPartitions.map(p => [p, getPartitionEpoch(p)]))
 
     const work = (async () => {
       state = 'warming'
@@ -472,7 +500,7 @@ function createEdgeSsoBroker({
         event: 'broker-refresh-start',
         trigger,
         url: redactUrl(url),
-        partition: partition || 'all-known',
+        partition: explicitPartition || targetPartitions[0] || 'default',
       })
 
       try {
@@ -481,31 +509,85 @@ function createEdgeSsoBroker({
         lastEdgeMode = String((res && res.mode) || '')
 
         if (res && res.ok && Array.isArray(res.cookies) && res.cookies.length > 0) {
-          mergeRamCookies(res.cookies)
-          const targetPartitions = getKnownPartitions(partition ? [partition, ...extraPartitions] : extraPartitions)
           const injectionResults = []
-          if (session && typeof session.fromPartition === 'function') {
-            for (const p of targetPartitions) {
-              const r = await injectCookiesIntoSession(session.fromPartition(p), ramCookies, { clearExisting: false })
-              hydratedPartitions.add(p)
+          let totalInjected = 0
+          let totalFailed = 0
+          let discardedStale = 0
+
+          for (const p of targetPartitions) {
+            // P0 #05: Discard late-arriving refresh if partition was cleared/revoked while in-flight
+            if (getPartitionEpoch(p) !== startEpochs.get(p)) {
+              discardedStale += 1
+              injectionResults.push({ partition: p, injectedCount: 0, failedCount: 0, discardedStale: true })
+              continue
+            }
+            if (session && typeof session.fromPartition === 'function') {
+              const r = await injectCookiesIntoSession(session.fromPartition(p), res.cookies, { clearExisting: false })
+              totalInjected += r.injectedCount
+              totalFailed += r.failedCount
+              if (r.injectedCount > 0) {
+                mergePartitionCookies(p, res.cookies)
+                hydratedPartitions.add(p)
+              }
               injectionResults.push({ partition: p, injectedCount: r.injectedCount, failedCount: r.failedCount })
+            } else {
+              mergePartitionCookies(p, res.cookies)
+              hydratedPartitions.add(p)
+              totalInjected += res.cookies.length
+              injectionResults.push({ partition: p, injectedCount: res.cookies.length, failedCount: 0 })
+            }
+          }
+
+          if (discardedStale === targetPartitions.length) {
+            state = 'idle'
+            emitState()
+            return {
+              ok: false,
+              discardedStale: true,
+              error: 'PARTITION_CLEARED_DURING_REFRESH',
+              injectionResults,
+              broker: status(),
+            }
+          }
+
+          // P0 #05: Never report ready/ok when ALL cookie writes failed!
+          if (totalInjected === 0) {
+            consecutiveFailures += 1
+            lastError = 'COOKIE_INJECTION_FAILED'
+            state = 'error'
+            appendB0SsoLog(userDataDir, {
+              event: 'broker-refresh-injection-failed',
+              trigger,
+              totalFailed,
+              partitionsAttempted: targetPartitions.length,
+            })
+            emitState()
+            return {
+              ok: false,
+              trigger,
+              mode: lastEdgeMode,
+              durationMs: lastDurationMs,
+              error: 'COOKIE_INJECTION_FAILED',
+              injectionResults,
+              broker: status(),
             }
           }
 
           state = 'ready'
           lastSuccessAt = new Date().toISOString()
-          lastCookieCount = res.cookies.length
+          lastCookieCount = totalInjected
           consecutiveFailures = 0
-          failureCountByKey.set(originKey, 0)
-          cooldownUntilByKey.delete(originKey)
+          failureCountByKey.set(flightKey, 0)
+          cooldownUntilByKey.delete(flightKey)
 
           appendB0SsoLog(userDataDir, {
             event: 'broker-refresh-ok',
             trigger,
             mode: lastEdgeMode,
             durationMs: lastDurationMs,
-            cookieCount: res.cookies.length,
-            partitionsHydrated: targetPartitions.length,
+            cookieCount: totalInjected,
+            failedCount: totalFailed,
+            partitionsHydrated: injectionResults.filter(r => r.injectedCount > 0).length,
           })
           emitState()
 
@@ -514,7 +596,8 @@ function createEdgeSsoBroker({
             trigger,
             mode: lastEdgeMode,
             durationMs: lastDurationMs,
-            cookieCount: res.cookies.length,
+            cookieCount: totalInjected,
+            failedCount: totalFailed,
             injectionResults,
             broker: status(),
           }
@@ -522,9 +605,9 @@ function createEdgeSsoBroker({
 
         // Failure path: track consecutive failures & engage cooldown to avoid loops
         consecutiveFailures += 1
-        const keyFails = (failureCountByKey.get(originKey) || 0) + 1
-        failureCountByKey.set(originKey, keyFails)
-        cooldownUntilByKey.set(originKey, Date.now() + cooldownMs)
+        const keyFails = (failureCountByKey.get(flightKey) || 0) + 1
+        failureCountByKey.set(flightKey, keyFails)
+        cooldownUntilByKey.set(flightKey, Date.now() + cooldownMs)
         lastError = String((res && res.error) || 'SSO_NOT_COMPLETED')
         state = keyFails >= 2 ? 'needs_manual_login' : 'cooldown'
 
@@ -549,9 +632,9 @@ function createEdgeSsoBroker({
         }
       } catch (err) {
         consecutiveFailures += 1
-        const keyFails = (failureCountByKey.get(originKey) || 0) + 1
-        failureCountByKey.set(originKey, keyFails)
-        cooldownUntilByKey.set(originKey, Date.now() + cooldownMs)
+        const keyFails = (failureCountByKey.get(flightKey) || 0) + 1
+        failureCountByKey.set(flightKey, keyFails)
+        cooldownUntilByKey.set(flightKey, Date.now() + cooldownMs)
         lastError = String((err && err.message) || err)
         state = keyFails >= 2 ? 'needs_manual_login' : 'cooldown'
 
@@ -570,11 +653,11 @@ function createEdgeSsoBroker({
           broker: status(),
         }
       } finally {
-        inflightByKey.delete(originKey)
+        inflightByKey.delete(flightKey)
       }
     })()
 
-    inflightByKey.set(originKey, work)
+    inflightByKey.set(flightKey, work)
     return work
   }
 
@@ -602,21 +685,31 @@ function createEdgeSsoBroker({
   }
 
   function recordInjectedCookies(cookies, partitionLabel = '') {
-    mergeRamCookies(cookies)
-    if (ramCookies.length > 0) {
+    const key = String(partitionLabel || '').trim()
+    if (!key) return
+    const merged = mergePartitionCookies(key, cookies)
+    if (merged.length > 0) {
       state = 'ready'
       lastSuccessAt = new Date().toISOString()
-      lastCookieCount = ramCookies.length
+      lastCookieCount = merged.length
       consecutiveFailures = 0
-      if (partitionLabel) hydratedPartitions.add(partitionLabel)
+      hydratedPartitions.add(key)
       emitState()
     }
   }
 
-  function clearInMemoryCookies() {
-    ramCookies = []
-    hydratedPartitions.clear()
-    state = 'idle'
+  function clearInMemoryCookies(partitionLabel = '') {
+    const key = String(partitionLabel || '').trim()
+    if (key) {
+      cookiesByPartition.delete(key)
+      hydratedPartitions.delete(key)
+      epochByPartition.set(key, (epochByPartition.get(key) || 0) + 1)
+    } else {
+      cookiesByPartition.clear()
+      hydratedPartitions.clear()
+      globalEpoch += 1
+    }
+    if (cookiesByPartition.size === 0) state = 'idle'
     emitState()
   }
 

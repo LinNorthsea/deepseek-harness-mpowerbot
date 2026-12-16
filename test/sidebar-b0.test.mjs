@@ -575,11 +575,15 @@ test('B1 EdgeSsoBroker: single-flight lock, cooldown, RAM hydration before Ctrl+
     assert.equal(r3.ok, true)
     assert.equal(broker.status().state, 'ready')
 
-    // 2. B05-1 FIX: brand-new workspace partition hydrated instantly from RAM cookies (and NEVER persisted to config JSON)
+    // 2. B05-1 + P0 #05 FIX: same prewarmed partition hydrates instantly from RAM cookies,
+    // while a brand-new unrelated workspace partition stays strictly isolated (and cookies NEVER persist to config JSON)
+    const defaultPart = sso.computeSidebarPartition('default')
+    const hydSame = await broker.hydratePartition(fakeSessionApi.fromPartition(defaultPart), defaultPart)
+    assert.equal(hydSame.hydrated, true)
+    assert.equal(hydSame.injectedCount, 1)
     const brandNewPart = broker.rememberWorkspace('C:\\work\\brand-new-ws')
-    const hyd = await broker.hydratePartition(fakeSessionApi.fromPartition(brandNewPart), brandNewPart)
-    assert.equal(hyd.hydrated, true)
-    assert.equal(hyd.injectedCount, 1)
+    const hydOther = await broker.hydratePartition(fakeSessionApi.fromPartition(brandNewPart), brandNewPart)
+    assert.equal(hydOther.hydrated, false, 'brand-new unrelated workspace must not silently inherit another partition cache')
     const cfgRaw = fs.readFileSync(path.join(tmpDir, ssoBrokerMod.CONFIG_FILENAME), 'utf8')
     assert.ok(!cfgRaw.includes('MEM_SECRET_VAL'), 'RAM cookies must NEVER be persisted to config file')
 
@@ -675,6 +679,143 @@ test('B05-3 FIX: CDP Page.captureScreenshot and /b0/task/screenshot fall back to
     assert.equal(cdpReply.result.data, fakePng.toString('base64'))
     ws.close()
     release()
+  } finally {
+    await ctrl.dispose()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #05: EdgeSsoBroker enforces strict A/B partition isolation, rejects all-failed injection, and clears cache on clear-cookies', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b1-p05-'))
+  const storeByPart = new Map()
+  let rejectAllWrites = false
+  const fakeSessionApi = {
+    fromPartition(partition) {
+      if (!storeByPart.has(partition)) storeByPart.set(partition, [])
+      const list = storeByPart.get(partition)
+      return {
+        cookies: {
+          async set(details) {
+            if (rejectAllWrites) throw new Error('COOKIE_WRITE_DENIED')
+            list.push({ ...details })
+          },
+          async get() { return [...list] },
+          async remove(_u, name) {
+            const idx = list.findIndex(c => c.name === name)
+            if (idx >= 0) list.splice(idx, 1)
+          },
+        },
+      }
+    },
+  }
+  const partA = sso.computeSidebarPartition('ws-alpha')
+  const partB = sso.computeSidebarPartition('ws-beta')
+  const broker = ssoBrokerMod.createEdgeSsoBroker({
+    userDataDir: tmpDir,
+    session: fakeSessionApi,
+    acquireFn: async () => ({
+      ok: true,
+      mode: 'headless',
+      durationMs: 120,
+      cookies: [{ name: 'TGC', value: 'VAL_A', domain: 'portal.corp.local', path: '/', secure: true, httpOnly: true, expires: -1 }],
+    }),
+  })
+  broker.rememberWorkspace('ws-alpha')
+  broker.rememberWorkspace('ws-beta')
+  try {
+    // 1. Refresh targeting A MUST NOT write into B
+    const resA = await broker.ensureAuthenticated('https://portal.corp.local/home', { partition: partA, force: true })
+    assert.equal(resA.ok, true)
+    assert.equal(storeByPart.get(partA)?.length, 1)
+    assert.equal(storeByPart.has(partB), false, 'Partition B must remain completely untouched')
+
+    // 2. Hydrating B must NOT read A's RAM cookies
+    const hydB = await broker.hydratePartition(fakeSessionApi.fromPartition(partB), partB)
+    assert.equal(hydB.hydrated, false)
+    assert.equal(storeByPart.get(partB)?.length, 0)
+
+    // 3. Clearing A clears A's RAM cache so re-hydration yields 0
+    broker.clearInMemoryCookies(partA)
+    const hydAAfterClear = await broker.hydratePartition(fakeSessionApi.fromPartition(partA), partA)
+    assert.equal(hydAAfterClear.hydrated, false)
+
+    // 4. All cookie writes rejected MUST return ok=false and state='error' (never 'ready')
+    rejectAllWrites = true
+    const failRes = await broker.ensureAuthenticated('https://portal.corp.local/home', { partition: partA, force: true })
+    assert.equal(failRes.ok, false)
+    assert.equal(failRes.error, 'COOKIE_INJECTION_FAILED')
+    assert.equal(broker.status().state, 'error')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #06: Takeover/pause blocks native screenshot & navigate, rejects expired/ambiguous leases, and surfaces navigation errors', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b1-p06-'))
+  const wc1 = createMockWebContents({ url: 'https://portal.corp.local/a', title: 'Tab A' })
+  const wc2 = createMockWebContents({ url: 'https://portal.corp.local/b', title: 'Tab B' })
+  const fakePng = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+  wc1.capturePage = async () => ({ toPNG: () => fakePng })
+  let failNav = false
+  wc1.loadURL = async (nextUrl) => {
+    if (failNav) throw new Error('ERR_NAME_NOT_RESOLVED')
+    wc1.setUrlForTest(nextUrl)
+  }
+
+  const ctrl = await b0Control.createSidebarB0Control({
+    userDataDir: tmpDir,
+    getMainWindow: () => null,
+    options: sso.resolveB0Options({}, { defaultEnabled: true }),
+  })
+  const headers = { Authorization: `Bearer ${ctrl.token}`, 'Content-Type': 'application/json' }
+  try {
+    const rel1 = ctrl.registerGuest('lease-tab-1', wc1, { partition: 'persist:p1' })
+    const rel2 = ctrl.registerGuest('lease-tab-2', wc2, { partition: 'persist:p2' })
+
+    // Create task on lease-tab-1
+    const { task } = await (await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/create`, {
+      method: 'POST', headers, body: JSON.stringify({ mode: 'foreground', access: 'interactive', lease: 'lease-tab-1' }),
+    })).json()
+
+    // Ambiguous navigate without lease in multi-tab mode -> 409; expired lease -> 409
+    const ambig = await fetch(`http://127.0.0.1:${ctrl.port}/b0/guest/navigate`, {
+      method: 'POST', headers, body: JSON.stringify({ url: 'https://portal.corp.local/x' }),
+    })
+    assert.equal(ambig.status, 409)
+    const expired = await fetch(`http://127.0.0.1:${ctrl.port}/b0/guest/navigate`, {
+      method: 'POST', headers, body: JSON.stringify({ lease: 'expired-lease', url: 'https://portal.corp.local/x' }),
+    })
+    assert.equal(expired.status, 409)
+
+    // Takeover -> BOTH native /b0/task/screenshot AND /b0/guest/navigate MUST return 403!
+    await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/takeover`, {
+      method: 'POST', headers, body: JSON.stringify({ taskId: task.taskId }),
+    })
+    const shotBlocked = await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/screenshot`, {
+      method: 'POST', headers, body: JSON.stringify({ taskId: task.taskId }),
+    })
+    assert.equal(shotBlocked.status, 403)
+    const navBlocked = await fetch(`http://127.0.0.1:${ctrl.port}/b0/guest/navigate`, {
+      method: 'POST', headers, body: JSON.stringify({ lease: 'lease-tab-1', url: 'https://portal.corp.local/hack' }),
+    })
+    assert.equal(navBlocked.status, 403)
+
+    // Handback -> screenshot & navigate work again; navigation failure returns 502!
+    await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/handback`, {
+      method: 'POST', headers, body: JSON.stringify({ taskId: task.taskId }),
+    })
+    const shotOk = await fetch(`http://127.0.0.1:${ctrl.port}/b0/task/screenshot`, {
+      method: 'POST', headers, body: JSON.stringify({ taskId: task.taskId }),
+    })
+    assert.equal(shotOk.status, 200)
+    failNav = true
+    const navFail = await fetch(`http://127.0.0.1:${ctrl.port}/b0/guest/navigate`, {
+      method: 'POST', headers, body: JSON.stringify({ lease: 'lease-tab-1', url: 'https://portal.corp.local/broken' }),
+    })
+    assert.equal(navFail.status, 502)
+
+    rel1()
+    rel2()
   } finally {
     await ctrl.dispose()
     fs.rmSync(tmpDir, { recursive: true, force: true })

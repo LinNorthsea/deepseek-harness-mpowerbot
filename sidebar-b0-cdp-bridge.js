@@ -859,6 +859,11 @@ async function createScopedCdpBridge({
   emitState()
 
   async function captureNativePng() {
+    if (controlState !== 'agent_running') {
+      const err = new Error(`TASK_CONTROL_NOT_ACTIVE: cannot capture screenshot while task is ${controlState}`)
+      err.code = 'CONTROL_NOT_ACTIVE'
+      throw err
+    }
     const wc = getLiveTarget()
     if (!wc || typeof wc.capturePage !== 'function') {
       throw new Error('Native capturePage unavailable on target')

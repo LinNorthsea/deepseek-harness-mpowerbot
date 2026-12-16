@@ -159,6 +159,16 @@ async function createSidebarB0Control({
     return false
   }
 
+  function isLeaseAutomationBlocked(lease) {
+    for (const rec of tasks.values()) {
+      if (rec.lease === lease) {
+        const cs = rec.bridge.status().controlState
+        if (cs === 'user_taken_over' || cs === 'paused') return cs
+      }
+    }
+    return null
+  }
+
   function registerGuest(lease, guest, info = {}) {
     if (!lease || !guest) return () => {}
     const entry = {
@@ -293,14 +303,17 @@ async function createSidebarB0Control({
     return out
   }
 
-  function pickGuest(lease) {
-    if (lease && guests.has(lease)) {
-      const rec = guests.get(lease)
-      if (rec && rec.guest && (!rec.guest.isDestroyed || !rec.guest.isDestroyed())) return rec
+  function pickGuest(lease, { strict = false } = {}) {
+    const hasExplicitLease = typeof lease === 'string' && lease.trim().length > 0
+    if (hasExplicitLease) {
+      if (!guests.has(lease.trim())) return null // P0 #06: never silently fall back on unknown/expired lease
+      const rec = guests.get(lease.trim())
+      return (rec && rec.guest && (!rec.guest.isDestroyed || !rec.guest.isDestroyed())) ? rec : null
     }
     const all = Array.from(guests.values()).filter(
       rec => rec.guest && (!rec.guest.isDestroyed || !rec.guest.isDestroyed())
     )
+    if (strict && all.length > 1) return null // P0 #06: refuse ambiguous target in multi-tab mode
     return all.length ? all[all.length - 1] : null
   }
 
@@ -574,6 +587,8 @@ async function createSidebarB0Control({
         removedCount += 1
       } catch { /* ignore */ }
     }
+    // P0 #05: Synchronously clear broker in-memory cache & bump epoch for this partition so stale refreshes are discarded!
+    broker.clearInMemoryCookies(partition)
     return { status: 200, payload: { ok: true, partition, removedCount } }
   }
 
@@ -736,12 +751,13 @@ async function createSidebarB0Control({
           return
         }
         if (u.pathname === '/b0/sso/refresh') {
-          const extra = Array.from(guests.values()).map(g => g.partition).filter(Boolean)
+          const explicitPartition = resolveTargetPartition(body)
           let r
           if (typeof body.url === 'string' && /^https?:\/\//i.test(body.url.trim())) {
+            // P0 #05: Scope refresh strictly to the requested partition (never broadcast to other workspaces!)
             r = await broker.ensureAuthenticated(body.url.trim(), {
-              partition: resolveTargetPartition(body),
-              extraPartitions: extra,
+              partition: explicitPartition,
+              extraPartitions: [],
               trigger: 'manual',
               force: body.force !== false,
               timeoutMs: Number(body.timeoutMs) || 45_000,
@@ -750,7 +766,7 @@ async function createSidebarB0Control({
             r = await broker.prewarmConfiguredSeeds({
               trigger: 'manual',
               force: body.force !== false,
-              extraPartitions: extra,
+              extraPartitions: explicitPartition ? [explicitPartition] : [],
             })
           }
           writeJson(res, r.ok || r.skipped ? 200 : 502, r)
@@ -761,6 +777,12 @@ async function createSidebarB0Control({
           const rec = tasks.get(taskId)
           if (!rec) {
             writeJson(res, 404, { ok: false, error: 'TASK_NOT_FOUND', taskId })
+            return
+          }
+          const st = rec.bridge.status()
+          // P0 #06: Respect paused / user_taken_over / revoked state on native screenshot path!
+          if (st.controlState !== 'agent_running') {
+            writeJson(res, 403, { ok: false, error: 'CONTROL_NOT_ACTIVE', controlState: st.controlState, taskId })
             return
           }
           const pngBuf = await rec.bridge.captureNativePng()
@@ -844,9 +866,30 @@ async function createSidebarB0Control({
           return
         }
         if (u.pathname === '/b0/guest/navigate') {
-          const rec = pickGuest(body.lease)
+          // P0 #06: Check taskId if supplied, strictly resolve lease (no silent cross-tab fallback),
+          // enforce paused/user_taken_over guard, and surface navigation errors honestly!
+          let targetLease = body.lease
+          if (typeof body.taskId === 'string' && body.taskId.trim()) {
+            const taskRec = tasks.get(body.taskId.trim())
+            if (!taskRec) {
+              writeJson(res, 404, { ok: false, error: 'TASK_NOT_FOUND', taskId: body.taskId.trim() })
+              return
+            }
+            const tState = taskRec.bridge.status().controlState
+            if (tState !== 'agent_running') {
+              writeJson(res, 403, { ok: false, error: 'CONTROL_NOT_ACTIVE', controlState: tState })
+              return
+            }
+            targetLease = taskRec.lease
+          }
+          const rec = pickGuest(targetLease, { strict: true })
           if (!rec) {
             writeJson(res, 409, { ok: false, error: 'NO_SIDEBAR_GUEST' })
+            return
+          }
+          const blockedState = isLeaseAutomationBlocked(rec.lease)
+          if (blockedState) {
+            writeJson(res, 403, { ok: false, error: 'CONTROL_NOT_ACTIVE', controlState: blockedState })
             return
           }
           const url = String(body.url || '').trim()
@@ -854,7 +897,16 @@ async function createSidebarB0Control({
             writeJson(res, 400, { ok: false, error: 'INVALID_URL' })
             return
           }
-          await rec.guest.loadURL(url).catch(() => {})
+          try {
+            await rec.guest.loadURL(url)
+          } catch (navErr) {
+            writeJson(res, 502, {
+              ok: false,
+              error: 'NAVIGATION_FAILED',
+              detail: String((navErr && navErr.message) || navErr).slice(0, 200),
+            })
+            return
+          }
           writeJson(res, 200, {
             ok: true,
             lease: rec.lease,
