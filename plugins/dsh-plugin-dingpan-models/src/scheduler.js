@@ -25,13 +25,22 @@ export function createRenewalScheduler({
 }) {
   let intervalId = null
   let unlockTimerId = null
+  let startupTimerId = null
   let lastAutoAttemptDate = null
+  let lastTickWallMs = null
   let disposed = false
 
   function clearUnlockTimer() {
     if (unlockTimerId != null) {
       clearTimer(unlockTimerId)
       unlockTimerId = null
+    }
+  }
+
+  function clearStartupTimer() {
+    if (startupTimerId != null) {
+      clearTimer(startupTimerId)
+      startupTimerId = null
     }
   }
 
@@ -59,6 +68,15 @@ export function createRenewalScheduler({
   async function tick() {
     if (disposed) return { skipped: 'disposed' }
     const now = nowFn()
+    const nowMs = now.getTime()
+    // Official Desktop standalone resume detection (no shell IPC required):
+    // A wall-clock jump > max(3 * tickIntervalMs, 120s) indicates sleep/hibernation resume!
+    const wokeFromSleep = lastTickWallMs != null && (nowMs - lastTickWallMs) > Math.max(tickIntervalMs * 3, 120_000)
+    lastTickWallMs = nowMs
+    if (wokeFromSleep) {
+      const wakeRes = onScreenUnlock()
+      if (wakeRes?.scheduled) return { wokeFromSleep: true, ...wakeRes }
+    }
     const today = localDateKey(now)
     const st = store.readEffective()
     if (st.policy.mode !== 'hybrid') return { skipped: 'not_hybrid' }
@@ -102,7 +120,14 @@ export function createRenewalScheduler({
 
   function start() {
     if (intervalId != null || disposed) return
+    lastTickWallMs = nowFn().getTime()
     intervalId = setIntervalFn(() => { void tick() }, tickIntervalMs)
+    // Standalone Official Desktop startup check: catch up missed daily renewal 15s after cold launch
+    clearStartupTimer()
+    startupTimerId = setTimer(() => {
+      startupTimerId = null
+      void tick()
+    }, 15_000)
   }
 
   function resetDailyAttempt() {
@@ -112,6 +137,7 @@ export function createRenewalScheduler({
   function dispose() {
     disposed = true
     clearUnlockTimer()
+    clearStartupTimer()
     if (intervalId != null) {
       clearIntervalFn(intervalId)
       intervalId = null

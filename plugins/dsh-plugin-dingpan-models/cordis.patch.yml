@@ -1,0 +1,3 @@
+- insert:
+    - id: dingpan-models
+      name: dsh-plugin-dingpan-models

@@ -1,8 +1,8 @@
 {
   "name": "dsh-plugin-dingpan-models",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "鼎磐模型 — One-click intranet model provisioning and daily auto-renewal plugin for DeepSeek Harness mPowerBot",
+  "description": "鼎磐模型 — Standalone intranet model provisioning and daily auto-renewal bundle for DeepSeek Harness Desktop",
   "type": "module",
   "main": "./src/host.js",
   "exports": {
@@ -10,9 +10,18 @@
     "./client": "./src/client.js",
     "./package.json": "./package.json"
   },
+  "files": [
+    "src",
+    "adapters",
+    "config",
+    "cordis.patch.yml"
+  ],
   "dsh": {
     "engines": {
-      "dsh": "0.2.2-rc.5"
+      "dsh": ">=0.2.2-rc.5"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web",

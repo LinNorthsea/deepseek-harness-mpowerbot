@@ -218,6 +218,28 @@ export function apply(ctx) {
     logger: ctx.logger || console,
   })
 
+  // S3 fix: Cross-version DSH Cordis compatibility (0.2.2-rc.5 AND >=0.2.3 / 0.3.0-rc.2).
+  // Capture `connection.authentication` dynamically via child ctx.inject so `connection.admit()`
+  // never throws `cannot get property "connection.authentication" without inject` on Official Desktop!
+  let admitConnection = ctx.connection
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['connection', 'connection.authentication'], authCtx => {
+        admitConnection = authCtx.connection
+        authCtx.on?.('dispose', () => {
+          if (admitConnection === authCtx.connection) admitConnection = ctx.connection
+        })
+      })
+    } catch { /* older DSH (<0.2.3) or unit test stub */ }
+  }
+
+  async function admitOwnerRequest(request, routePeer = null) {
+    if (routePeer?.principal?.kind === 'owner') {
+      return { peer: routePeer, rejection: null }
+    }
+    return await Promise.resolve(admitConnection.admit(request))
+  }
+
   ctx.effect(() => {
     service.scheduler.start()
     const onIpc = message => {
@@ -235,7 +257,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: STATUS_PATH,
-    handler: async (request, response) => {
+    handler: async (request, response, routePeer) => {
       const send = (code, value) => {
         response.writeHead(code, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -244,9 +266,9 @@ export function apply(ctx) {
         response.end(JSON.stringify(value))
       }
       try {
-        const admission = ctx.connection.admit(request)
-        if (!admission.peer || admission.peer.principal.kind !== 'owner') {
-          send(admission.rejection ?? 403, { error: '需要 DSH 本机用户认证。' })
+        const admission = await admitOwnerRequest(request, routePeer)
+        if (!admission?.peer || admission.peer.principal?.kind !== 'owner') {
+          send(admission?.rejection ?? 403, { error: '需要 DSH 本机用户认证。' })
           return
         }
         if (request.method === 'GET') {

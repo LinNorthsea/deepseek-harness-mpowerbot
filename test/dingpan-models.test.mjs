@@ -420,3 +420,76 @@ test('Issue AU: intranet-runtime exports Windows enterprise CA bundle and inject
   assert.equal(env.PIP_CERT, res.caBundlePath)
   assert.equal(env.NODE_EXTRA_CA_CERTS, res.caBundlePath)
 })
+
+test('S3 Official Desktop 0.3.0 standalone bundle: dynamic connection.authentication inject, cordis.patch.yml, and sleep-wake clock-jump renewal', async t => {
+  const pkg = JSON.parse(readFileSync(new URL('../plugins/dsh-plugin-dingpan-models/package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.version, '0.2.0')
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+  const patchYml = readFileSync(new URL('../plugins/dsh-plugin-dingpan-models/cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patchYml, /dsh-plugin-dingpan-models/)
+
+  // Strict DSH 0.3.0-rc.2 Cordis proxy: root connection.admit throws unless child ctx.inject(['connection','connection.authentication']) is used
+  const { apply } = await import('../plugins/dsh-plugin-dingpan-models/src/host.js')
+  const home = mkdtempSync(join(tmpdir(), 'dp-s3-home-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => { if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome })
+
+  let handler = null
+  const cleanups = []
+  apply({
+    logger: { info() {}, warn() {}, error() {} },
+    effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c) },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes('connection.authentication')) {
+        cb({ connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }, on() {} })
+      }
+    },
+    connection: {
+      admit() { throw new Error('cannot get property "connection.authentication" without inject') },
+    },
+    webServer: {
+      register(r) { handler = r.handler; return () => {} },
+    },
+  })
+  t.after(() => { for (const fn of cleanups) fn() })
+
+  let code = 0
+  let body = ''
+  await handler(
+    { method: 'GET', url: '/api/dingpan-models/status', headers: {} },
+    { writeHead(c) { code = c; return this }, end(s) { body = String(s || '') } },
+  )
+  assert.equal(code, 200)
+  assert.equal(JSON.parse(body).models.length, 3)
+
+  // Sleep-wake clock jump (> 120s between ticks) triggers unlock fallback without shell IPC
+  const schedDir = mkdtempSync(join(tmpdir(), 'dp-s3-sched-'))
+  t.after(() => rmSync(schedDir, { recursive: true, force: true }))
+  let now = new Date('2026-12-17T08:00:00')
+  const store = openStateStore(schedDir, [
+    { role: 'llm', roleLabel: '对话', name: 'M1' },
+  ], { nowFn: () => now })
+  let triggered = 0
+  const timers = []
+  const sched = createRenewalScheduler({
+    store,
+    nowFn: () => now,
+    tickIntervalMs: 30_000,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    setTimer: fn => { timers.push(fn); return timers.length },
+    clearTimer: () => {},
+    onTrigger: async () => { triggered += 1; return { ok: true } },
+  })
+  sched.start()
+  // Simulate 10-minute hibernation wake-up
+  now = new Date('2026-12-17T08:10:00')
+  const wake = await sched.tick()
+  assert.equal(wake.wokeFromSleep, true)
+  assert.equal(wake.scheduled, true)
+  await timers.at(-1)()
+  assert.equal(triggered, 1)
+  sched.dispose()
+})
